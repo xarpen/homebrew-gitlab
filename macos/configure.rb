@@ -76,7 +76,13 @@ write_new(File.join(app, '.gitlab_shell_secret'), SecureRandom.hex(32) + "\n")
 write_new(File.join(app, '.gitlab_workhorse_secret'), SecureRandom.base64(32) + "\n")
 
 FileUtils.mkdir_p(File.join(home, '.ssh'), mode: 0o700)
-FileUtils.mkdir_p(File.join(state, 'public', 'uploads'), mode: 0o700)
+uploads = File.join(state, 'public', 'uploads')
+FileUtils.mkdir_p(File.join(uploads, 'tmp'), mode: 0o700)
+File.chmod(0o700, uploads, File.join(uploads, 'tmp'))
+# GitLab's upstream diagnostic resolves Rails.root/public/uploads even when
+# uploads.storage_path points elsewhere. Keep a single directory, not two.
+FileUtils.mkdir_p(File.join(app, 'public'))
+File.symlink('../../data/public/uploads', File.join(app, 'public', 'uploads'))
 %w[log tmp/pids tmp/sockets/private builds].each { |p| FileUtils.mkdir_p(File.join(app, p)) }
 
 # Gitaly's generator in lib/gitlab/setup_helper.rb uses these local settings.

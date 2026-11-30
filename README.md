@@ -80,7 +80,7 @@ This updates the **installer only**. No stable versioned formula or supported in
 
 ## Current limitations
 
-- Native Intel build and runtime not yet validated.
+- Native Intel build and initial runtime validated on one macOS machine; repeatability and full end-to-end operations remain unverified.
 - User LaunchAgents require a GUI login; no production LaunchDaemons, TLS, system SSH, KAS, Pages or registry.
 - No tested backup restore, automatic service upgrades, or stable Homebrew release.
 - Upstream support guide: https://docs.gitlab.com/install/self_compiled/
@@ -95,3 +95,7 @@ macOS launchd must supply a valid locale to PostgreSQL; its private cluster uses
 ### SQL schema import recovery
 
 The private PostgreSQL service uses `max_locks_per_transaction=512` to accommodate the large single-transaction GitLab schema import. If the first setup failed specifically with lock-table exhaustion, stop the instance and run `python3.13 "$(brew --prefix gitlab-native)/libexec/macos/repair_schema.py" ~/.gitlab-native`. Recovery is restricted to an uninitialized instance with the expected failed setup log, a stopped private cluster, and a matching installer fingerprint. It moves the failed cluster, its initialization markers, log and initial password into a private `failed-schema-*` directory without deleting them. Then resume the retained installer; it initializes a new cluster and reuses every completed build stage. Never manually remove initialization markers or use this recovery for a working GitLab server.
+
+### Native diagnostics
+
+An Intel macOS instance has successfully compiled the pinned components, initialized the GitLab database and frontend, started all six LaunchAgents, and passed the upstream GitLab Shell, Gitaly, Sidekiq and database migration checks. HTTP repository operations, restart reliability, backup and restore still require end-to-end testing. The upstream `gitlab:check` looks for Linux systemd or SysV service files; that warning does not apply to our launchd services. Do not install dummy Linux service files. The uploads path is stored under `data/public/uploads` and linked from `app/public/uploads` for the upstream path check.
