@@ -1,0 +1,20 @@
+{
+  "version": "19.6.2",
+  "url": "https://gitlab.com/gitlab-org/gitlab-foss.git",
+  "tag": "v19.6.2",
+  "commit": "1d622aeef067af01274e9569ac3760c8c15c7e1d",
+  "components": {
+    "gitaly": {
+      "version": "19.6.2",
+      "url": "https://gitlab.com/gitlab-org/gitaly.git",
+      "tag": "v19.6.2",
+      "commit": "06829471c06c8f5b21eb29d8d4d034381d38a9ce"
+    },
+    "shell": {
+      "version": "14.61.0",
+      "url": "https://gitlab.com/gitlab-org/gitlab-shell.git",
+      "tag": "v14.61.0",
+      "commit": "9c0a13cbca4596fc4bfb7c30e3833e3a89e5678d"
+    }
+  }
+}

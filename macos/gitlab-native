@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Experimental, private, native GitLab instance; never deploy production data."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+from native_safety import clean_build_env, socket_path_fits, compatible_revision, initdb_args
+from native_report import instance_report, safe_version, safe_revision
+from native_source import copy_installer, installer_digest, load_lock, stage_source
+
+SOURCE = Path(__file__).resolve().parent.parent
+STAGES = ("workhorse", "shell", "gitaly", "gems", "yarn")
+SERVICES = ("postgres", "redis", "gitaly", "puma", "sidekiq", "workhorse")
+DB_PORT = "15432"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def capture(args, env=None, cwd=None):
+    return subprocess.check_output([str(a) for a in args], env=env, cwd=cwd,
+                                   text=True, stderr=subprocess.STDOUT).strip()
+
+
+def version_tuple(text):
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    require(match, "Cannot parse version: " + text)
+    return tuple(map(int, match.groups()))
+
+
+def supported(name, text):
+    v = version_tuple(text)
+    if name == "ruby":
+        return v[:2] == (3, 4) and v >= (3, 4, 12)
+    if name == "go":
+        return (v[:2] == (1, 26) and v >= (1, 26, 10) or
+                v[:2] == (1, 27) and v >= (1, 27, 3)) and not re.search(r"rc|beta|devel", text)
+    if name == "node":
+        return v[:2] >= (22, 23) and v[0] == 22
+    if name == "git":
+        return v >= (2, 51, 0)
+    if name == "yarn":
+        return v[:2] == (1, 22)
+    raise ValueError(name)
+
+
+def platform_check():
+    require(platform.system() == "Darwin" and platform.machine() == "x86_64",
+            "This first port requires native Intel macOS.")
+    require(platform.mac_ver()[0].startswith("15."), "Requires macOS Sequoia 15.x.")
+    require(os.getuid() != 0, "Never run this experimental instance with sudo.")
+    capture(["xcode-select", "-p"])
+
+
+def tool_environment():
+    brew = shutil.which("brew")
+    require(brew, "Homebrew not on PATH. Install compatible tools first.")
+    env = clean_build_env(os.environ)
+    env["GOTOOLCHAIN"] = "local"
+    env["GOOS"] = "darwin"
+    env["GOARCH"] = "amd64"
+    prefix = Path(capture([brew, "--prefix"]))
+    bins = []
+    pc = []
+    missing = []
+    for name in ("ruby@3.4", "node@22", "postgresql@17", "go", "make", "git", "redis",
+                 "openssl@3", "libyaml", "libxml2", "libxslt", "gettext", "re2", "pcre2", "icu4c", "curl", "expat"):
+        try:
+            p = Path(capture([brew, "--prefix", name]))
+        except subprocess.CalledProcessError:
+            missing.append(name)
+            continue
+        if not p.is_dir():
+            missing.append(name)
+            continue
+        bins.append(str(p / "bin"))
+        pc.extend([str(p / "lib/pkgconfig"), str(p / "share/pkgconfig")])
+    require(not missing, "Missing Homebrew dependencies: " + ", ".join(missing))
+    bins.extend([str(prefix / "opt/python@3.13/libexec/bin"),
+                 str(prefix / "opt/gnu-sed/libexec/gnubin"),
+                 str(prefix / "opt/coreutils/libexec/gnubin"), str(prefix / "bin"),
+                 "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    env["PATH"] = os.pathsep.join(bins)
+    env["PKG_CONFIG_PATH"] = os.pathsep.join(pc)
+    return env
+
+
+def doctor():
+    platform_check()
+    env = tool_environment()
+    for name, args in (
+        ("ruby", ["ruby", "--version"]), ("go", ["go", "env", "GOVERSION"]),
+        ("node", ["node", "--version"]), ("git", ["git", "--version"]),
+        ("yarn", ["yarn", "--version"])
+    ):
+        version = capture(args, env)
+        print(name + ": " + version)
+        require(supported(name, version), "Unsupported or unpatched " + name + "; see macos/README.md")
+    require(capture(["go", "env", "GOHOSTOS", "GOHOSTARCH"], env).splitlines() == ["darwin", "amd64"],
+            "Go must run natively on Intel macOS")
+    require("GNU Make" in capture(["gmake", "--version"], env), "GNU Make required")
+    pg = capture(["psql", "--version"], env)
+    print(pg)
+    require(re.search(r"\b17\.", pg), "PostgreSQL 17 required")
+    print(capture(["redis-server", "--version"], env))
+    for exe in ("lipo", "pkg-config", "cmake", "sed", "launchctl", "curl", "initdb", "redis-cli"):
+        require(shutil.which(exe, path=env["PATH"]), "Missing executable: " + exe)
+    require("GNU sed" in capture(["sed", "--version"], env), "GNU sed required for upstream asset task")
+    print("Build environment checks passed.")
+    return env
+
+
+def source_revision():
+    return installer_digest(SOURCE)
+
+
+def safe_root(value):
+    path = Path(value).expanduser().absolute()
+    require(path == path.resolve(), "Instance path must be absolute and contain no symlink or '..'")
+    require(re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)), "Use an ASCII instance path without spaces")
+    require(len(str(path).encode()) <= 60 and socket_path_fits(path),
+            "Use a shorter path for Darwin Unix sockets")
+    require(path.parent.is_dir(), "Instance parent must exist")
+    return path
+
+
+def private_write(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(value)
+    path.chmod(0o600)
+
+
+class Instance:
+    def __init__(self, root):
+        self.root = root
+        self.app = root / "app"
+        self.installer = root / "installer"
+        self.run_dir = root / "run"
+        self.data = root / "data"
+        self.logs = root / "logs"
+        self.user = pwd.getpwuid(os.getuid()).pw_name
+        self.meta = root / "instance.json"
+        self.label = "org.gitlab.native." + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+        self.domain = "gui/" + str(os.getuid())
+        self.env = None
+
+    def require_instance(self):
+        require(self.root.is_dir() and self.root.stat().st_uid == os.getuid() and
+                self.root.stat().st_mode & 0o077 == 0 and self.meta.is_file(),
+                "No private prepared instance here. Run prepare with a new directory.")
+        metadata = json.loads(self.meta.read_text())
+        require(metadata.get("uid") == os.getuid() and metadata.get("root") == str(self.root),
+                "Instance owner/path mismatch.")
+        return metadata
+
+    @contextlib.contextmanager
+    def lock(self):
+        self.require_instance()
+        with (self.root / ".lock").open("a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Another instance operation is running.")
+            yield
+
+    def require_current_revision(self):
+        metadata = self.require_instance()
+        require(compatible_revision(metadata, source_revision()) and
+                metadata.get("upstream_commit") == load_lock(SOURCE)["commit"],
+                "Installer or upstream changed. Use the instance copy or a fresh test directory.")
+
+    def runtime_env(self, checked=None):
+        if self.env is None:
+            self.env = (checked or tool_environment()).copy()
+            self.env.update(
+                HOME=str(self.root / "home"), TMPDIR=str(self.run_dir / "tmp"),
+                GEM_HOME=str(self.root / "gems"), GEM_PATH=str(self.root / "gems"),
+                BUNDLE_GEMFILE=str(self.app / "Gemfile"), BUNDLE_PATH=str(self.app / "vendor/bundle"),
+                BUNDLE_WITHOUT="development:test:kerberos", BUNDLE_DEPLOYMENT="true",
+                RAILS_ENV="production", NODE_ENV="production", NODE_OPTIONS="--max-old-space-size=4096",
+                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                PGPASSFILE=str(self.root / "home/.pgpass")
+            )
+            self.env["PATH"] = os.pathsep.join([str(self.root / "gems/bin"),
+                                                str(self.root / "bin"),
+                                                str(self.root / "gitaly/_build/bin"),
+                                                self.env["PATH"]])
+        return self.env
+
+    def command(self, args, stage, cwd=None, extra=None):
+        argv = [str(a) for a in args]
+        env = self.runtime_env().copy()
+        if extra:
+            env.update(extra)
+        # Do not echo the initial administrator password from upstream task output.
+        password = (extra or {}).get("GITLAB_ROOT_PASSWORD")
+        print("+ " + " ".join(argv), flush=True)
+        with (self.logs / (stage + ".log")).open("a", encoding="utf-8") as log:
+            log.write("\n+ " + " ".join(argv) + "\n")
+            with subprocess.Popen(argv, cwd=cwd or self.app, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+                for line in proc.stdout:
+                    if password:
+                        line = line.replace(password, "[REDACTED]")
+                    log.write(line)
+                    log.flush()
+                    print(line, end="", flush=True)
+                code = proc.wait()
+            require(code == 0, "Failed: " + stage + "; log: " + str(log.name))
+
+    def mark(self, name):
+        private_write(self.root / ("." + name), "ok\n")
+
+    def marked(self, name):
+        return (self.root / ("." + name)).is_file()
+
+    def prepare(self):
+        checked = doctor()
+        rev = source_revision()
+        require(not self.root.exists(), "Instance path already exists; never overwrite an instance.")
+        self.root.mkdir(mode=0o700)
+        for name in ("run/tmp", "run/gitaly", "data/repositories", "data/shared", "data/redis",
+                     "data/backups", "logs", "home", "gems", "bin", "agents"):
+            (self.root / name).mkdir(parents=True, mode=0o700)
+        self.app.mkdir(mode=0o700)
+        try:
+            self.installer.mkdir(mode=0o700)
+            copy_installer(SOURCE, self.installer, rev)
+            lock = stage_source(self.installer, self.app, rev, checked)
+            self.runtime_env(checked)
+            git = shutil.which("git", path=checked["PATH"])
+            self.command(["ruby", self.installer / "macos/configure.rb", self.root, self.user, git, "8929"], "configure")
+            private_write(self.meta, json.dumps({"uid": os.getuid(), "root": str(self.root),
+                                                 "revision": rev, "version": lock["version"],
+                                                 "upstream_commit": lock["commit"],
+                                                 "port": 8929}, indent=2) + "\n")
+        except BaseException:
+            print("Preparation incomplete. Files retained at " + str(self.root), file=sys.stderr)
+            raise
+        print("Prepared " + str(self.root) + " at " + rev)
+
+    def ensure_no_jobs(self):
+        require(not any(self.loaded(s) for s in SERVICES), "Stop this instance before building.")
+
+    def manifest(self, file):
+        version = (self.app / file).read_text().strip()
+        require(re.fullmatch(r"\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?", version),
+                "Expected an upstream version tag in " + file)
+        return version
+
+    def clone_component(self, name, upstream, manifest):
+        dest = self.root / name
+        version = self.manifest(manifest)
+        pin = load_lock(self.installer)["components"][name]
+        require(version == pin["version"], "Component manifest differs from source lock: " + name)
+        if not dest.exists():
+            self.command(["git", "-c", "advice.detachedHead=false", "clone", "--depth", "1",
+                          "--branch", pin["tag"], "--", pin["url"], dest], name)
+        require((dest / ".git").is_dir(), "Incomplete component clone: " + str(dest))
+        env = self.runtime_env()
+        actual = capture(["git", "rev-parse", "HEAD"], env, dest)
+        tag = capture(["git", "rev-parse", "v" + version + "^{commit}"], env, dest)
+        require(actual == tag == pin["commit"], "Component checkout differs from pinned commit: " + name)
+        return dest
+
+    def native(self, binary):
+        require(binary.is_file() and os.access(binary, os.X_OK), "Missing binary: " + str(binary))
+        self.command(["lipo", "-verify_arch", "x86_64", binary], "binaries")
+
+    def build_stage(self, stage):
+        if self.marked("built-" + stage):
+            print("Already built: " + stage)
+            return
+        if stage == "workhorse":
+            require(self.manifest("GITLAB_WORKHORSE_VERSION") ==
+                    (self.app / "workhorse/VERSION").read_text().strip(), "Workhorse version mismatch")
+            self.command(["gmake", "-C", self.app / "workhorse", "PREFIX=" + str(self.root),
+                          "DESTDIR=", "install"], stage)
+            for name in ("gitlab-workhorse", "gitlab-resize-image", "gitlab-zip-cat", "gitlab-zip-metadata"):
+                self.native(self.root / "bin" / name)
+            self.command([self.root / "bin/gitlab-workhorse", "-version"], stage)
+        elif stage == "shell":
+            dest = self.clone_component("shell", "gitlab-shell", "GITLAB_SHELL_VERSION")
+            for name, source in (("config.yml", self.root / "shell.yml"),
+                                 (".gitlab_shell_secret", self.app / ".gitlab_shell_secret")):
+                target = dest / name
+                if not target.is_symlink():
+                    require(not target.exists(), "Refusing to replace " + str(target))
+                    target.symlink_to(source)
+                require(target.resolve() == source, "Unexpected shell config link")
+            self.command(["gmake", "make_necessary_dirs", "build"], stage, dest)
+            self.native(dest / "bin/gitlab-shell")
+        elif stage == "gitaly":
+            dest = self.clone_component("gitaly", "gitaly", "GITALY_SERVER_VERSION")
+            self.command(["gmake", "all"], stage, dest)
+            self.native(dest / "_build/bin/gitaly")
+            self.native(dest / "_build/bin/gitaly-backup")
+            self.command([dest / "_build/bin/gitaly", "-version"], stage)
+        elif stage == "gems":
+            lock = (self.app / "Gemfile.lock").read_text()
+            version = re.search(r"(?m)^BUNDLED WITH\n\s+([0-9.]+)\s*$", lock)
+            require(version, "Cannot locate pinned Bundler version")
+            self.command(["gem", "install", "bundler", "--version", version.group(1), "--no-document"], stage)
+            self.command(["bundle", "_" + version.group(1) + "_", "install", "--jobs", "4"], stage)
+            self.command(["bundle", "check"], stage)
+        elif stage == "yarn":
+            self.command(["yarn", "install", "--production", "--frozen-lockfile", "--non-interactive"], stage)
+        else:
+            raise ValueError(stage)
+        self.mark("built-" + stage)
+
+    def build(self, stages):
+        self.require_current_revision()
+        self.ensure_no_jobs()
+        self.runtime_env(doctor())
+        for stage in stages:
+            self.build_stage(stage)
+
+    def service_args(self):
+        return {
+            "postgres": ["postgres", "-D", self.data / "postgres", "-h", "", "-k", self.run_dir,
+                         "-p", DB_PORT, "-c", "unix_socket_permissions=0700"],
+            "redis": ["redis-server", self.root / "redis.conf"],
+            "gitaly": [self.root / "gitaly/_build/bin/gitaly", self.root / "gitaly.toml"],
+            "puma": ["bundle", "exec", "puma", "--config", self.app / "config/puma.rb",
+                     "--environment", "production"],
+            "sidekiq": ["bundle", "exec", "ruby", self.app / "bin/sidekiq-cluster", "*",
+                        "-P", self.app / "tmp/pids/sidekiq.pid"],
+            "workhorse": [self.root / "bin/gitlab-workhorse", "-listenNetwork", "tcp",
+                          "-listenAddr", "127.0.0.1:8929", "-authBackend", "http://127.0.0.1:8080",
+                          "-authSocket", self.run_dir / "puma.sock", "-documentRoot", self.app / "public",
+                          "-secretPath", self.app / ".gitlab_workhorse_secret",
+                          "-config", self.root / "workhorse.toml"]
+        }
+
+    def full_label(self, name):
+        return self.label + "." + name
+
+    def loaded(self, name):
+        return subprocess.run(["/bin/launchctl", "print", self.domain + "/" + self.full_label(name)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    def job_state(self, name):
+        proc = subprocess.run(["/bin/launchctl", "print", self.domain + "/" + self.full_label(name)],
+                              capture_output=True, text=True)
+        if proc.returncode:
+            return "not loaded"
+        match = re.search(r"(?m)^\s*state = (.+)$", proc.stdout)
+        return match.group(1).strip() if match else "loaded (unknown state)"
+
+    def agent(self, name):
+        env = self.runtime_env()
+        argv = [str(a) for a in self.service_args()[name]]
+        executable = shutil.which(argv[0], path=env["PATH"])
+        require(executable, "Missing service executable: " + argv[0])
+        argv[0] = executable
+        # Keep service environment explicit; don't inherit interactive shell secrets.
+        keys = ("PATH", "HOME", "TMPDIR", "GEM_HOME", "GEM_PATH", "BUNDLE_GEMFILE",
+                "BUNDLE_PATH", "BUNDLE_WITHOUT", "BUNDLE_DEPLOYMENT", "RAILS_ENV",
+                "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "PGPASSFILE")
+        return {"Label": self.full_label(name), "ProgramArguments": argv,
+                "WorkingDirectory": str(self.app), "EnvironmentVariables": {k: env[k] for k in keys},
+                "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "Umask": 63,
+                "StandardOutPath": str(self.logs / (name + ".stdout.log")),
+                "StandardErrorPath": str(self.logs / (name + ".stderr.log"))}
+
+    def start_job(self, name):
+        if self.loaded(name):
+            return
+        path = self.root / "agents" / (name + ".plist")
+        path.write_bytes(plistlib.dumps(self.agent(name)))
+        subprocess.run(["/usr/bin/plutil", "-lint", str(path)], check=True)
+        subprocess.run(["/bin/launchctl", "bootstrap", self.domain, str(path)], check=True)
+
+    def stop_job(self, name):
+        if self.loaded(name):
+            subprocess.run(["/bin/launchctl", "bootout", self.domain + "/" + self.full_label(name)], check=True)
+
+    def wait_for(self, description, predicate, timeout=90):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if predicate():
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            time.sleep(2)
+        raise RuntimeError("Timed out waiting for " + description + "; inspect " + str(self.logs))
+
+    def socket_ready(self, name):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect(str(self.run_dir / name))
+        return True
+
+    def postgres_ready(self):
+        return subprocess.run(["pg_isready", "-h", str(self.run_dir), "-p", DB_PORT],
+                              env=self.runtime_env(), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+
+    def redis_ready(self):
+        return capture(["redis-cli", "-s", self.run_dir / "redis.sock", "ping"], self.runtime_env()) == "PONG"
+
+    def start_backend(self):
+        require(subprocess.run(["/bin/launchctl", "print", self.domain],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0,
+                "Use Terminal in a logged-in macOS GUI session; launchd GUI domain unavailable.")
+        self.start_job("postgres")
+        self.wait_for("PostgreSQL", self.postgres_ready)
+        self.start_job("redis")
+        self.wait_for("Redis", self.redis_ready)
+        self.start_job("gitaly")
+        self.wait_for("Gitaly socket", lambda: self.socket_ready("gitaly.sock"))
+
+    def rake(self, task, stage, extra=None):
+        self.command(["bundle", "exec", "rake", task], stage, extra=extra)
+
+    def init(self):
+        self.require_current_revision()
+        require(all(self.marked("built-" + s) for s in STAGES), "Complete build first.")
+        self.ensure_no_jobs()
+        require(not self.marked("init-attempted") and not (self.data / "postgres").exists(),
+                "Database initialization already attempted. Refusing to reset any existing data.")
+        self.mark("init-attempted")
+        self.command(initdb_args(self.data, self.user), "init")
+        try:
+            self.start_backend()
+            args = ["-h", self.run_dir, "-p", DB_PORT, "-U", self.user]
+            # Upstream gitlab:setup resets the database; install extensions in
+            # template1 of this private cluster so they survive recreation.
+            for extension in ("pg_trgm", "btree_gist", "plpgsql"):
+                self.command(["psql", *args, "-d", "template1", "-v", "ON_ERROR_STOP=1",
+                              "-c", "CREATE EXTENSION IF NOT EXISTS " + extension], "init")
+            self.command(["createdb", *args, "gitlabhq_production"], "init")
+            password = secrets.token_urlsafe(24)
+            private_write(self.root / "initial-root-password", password + "\n")
+            # gitlab:setup resets the DB. It must NEVER run against an existing instance.
+            self.rake("gitlab:setup", "init", {"force": "yes", "GITLAB_ROOT_PASSWORD": password})
+            self.mark("initialized")
+        finally:
+            self.stop()
+        print("Initial root password file: " + str(self.root / "initial-root-password"))
+
+    def assets(self):
+        self.require_current_revision()
+        require(self.marked("initialized"), "Initialize the private database first.")
+        self.ensure_no_jobs()
+        if self.marked("assets"):
+            print("Already compiled assets.")
+            return
+        try:
+            self.start_backend()
+            self.rake("gitlab:assets:compile", "assets")
+            self.mark("assets")
+        finally:
+            self.stop()
+
+    def start(self):
+        self.require_current_revision()
+        require(self.marked("initialized") and self.marked("assets"), "Complete init and assets first.")
+        # Only loopback HTTP. No public listener, system SSH or administrator access.
+        if not self.loaded("workhorse"):
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", 8929))
+                except OSError as error:
+                    raise RuntimeError("HTTP port 8929 unavailable; stop its owner first.") from error
+        try:
+            self.start_backend()
+            self.start_job("puma")
+            self.wait_for("Puma socket", lambda: self.socket_ready("puma.sock"), 300)
+            self.start_job("sidekiq")
+            self.start_job("workhorse")
+            self.wait_for("GitLab readiness", self.ready, 300)
+        except BaseException:
+            print("Startup failed; stopping this instance. Logs are retained.", file=sys.stderr)
+            self.stop()
+            raise
+        print("GitLab: http://127.0.0.1:8929")
+
+    def ready(self):
+        if not all(self.job_state(name) == "running" for name in SERVICES):
+            return False
+        # Ignore proxy environment variables when connecting to the local instance.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8929/-/readiness?all=1", timeout=3) as response:
+            return response.status == 200
+
+    def stop(self):
+        errors = []
+        for service in reversed(SERVICES):
+            try:
+                self.stop_job(service)
+            except subprocess.CalledProcessError:
+                errors.append(service)
+        require(not errors, "Could not stop: " + ", ".join(errors))
+
+    def status(self):
+        for name in SERVICES:
+            print(name + ": " + self.job_state(name))
+        print("Logs: " + str(self.logs))
+        try:
+            print("HTTP readiness: " + ("OK" if self.ready() else "not ready"))
+        except OSError:
+            print("HTTP readiness: not ready")
+
+    def check(self):
+        self.require_current_revision()
+        require(self.ready(), "HTTP readiness failed.")
+        self.rake("gitlab:env:info", "check")
+        self.rake("gitlab:check", "check", {"SANITIZE": "true"})
+
+    def backup(self):
+        self.require_current_revision()
+        require(self.ready(), "Start the instance before taking a GitLab backup.")
+        self.rake("gitlab:backup:create", "backup")
+        print("Application backup directory: " + str(self.data / "backups"))
+        print("Separately and securely back up config/secrets.yml and component secrets. Restore is not yet validated.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--instance", default="~/.gitlab-native",
+                        help="private instance directory; use a new path for each source revision")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("version", "report", "doctor", "prepare", "install", "resume", "init", "assets", "start", "stop", "status", "check", "backup"):
+        sub.add_parser(command)
+    plan = sub.add_parser("plan-upgrade", help="Read-only upgrade path to the packaged version")
+    plan.add_argument("installed_version", help="Existing stable GitLab version X.Y.Z")
+    build = sub.add_parser("build")
+    build.add_argument("--component", choices=STAGES)
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.command == "version":
+        lock = load_lock(SOURCE)
+        print("GitLab FOSS " + lock["version"])
+        print("Upstream commit: " + lock["commit"])
+        print("Installer SHA256: " + source_revision())
+        return
+    if args.command == "report":
+        report = instance_report(safe_root(args.instance))
+        revision = None
+        try:
+            revision = safe_revision(source_revision())
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        report.update({
+            "platform": platform.system(),
+            "architecture": platform.machine(),
+            "macos_version": platform.mac_ver()[0],
+            "python_version": platform.python_version(),
+            "source_version": safe_version(load_lock(SOURCE)["version"]),
+            "upstream_commit": load_lock(SOURCE)["commit"],
+            "source_revision": revision,
+        })
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    if args.command == "plan-upgrade":
+        ruby = shutil.which("ruby")
+        require(ruby, "Ruby is required for the read-only upgrade planner.")
+        subprocess.run([ruby, str(SOURCE / "macos/upgrade_plan.rb"), args.installed_version],
+                       env=clean_build_env(os.environ), check=True)
+        return
+    if args.command == "doctor":
+        doctor()
+        return
+    platform_check()
+    instance = Instance(safe_root(args.instance))
+    if args.command in ("prepare", "install"):
+        instance.prepare()
+        if args.command == "prepare":
+            return
+    with instance.lock():
+        if args.command in ("install", "resume"):
+            instance.require_current_revision()
+            if not instance.marked("initialized"):
+                instance.build(STAGES)
+                instance.init()
+            if not instance.marked("assets"):
+                instance.assets()
+            instance.start()
+        elif args.command == "build":
+            instance.build((args.component,) if args.component else STAGES)
+        else:
+            getattr(instance, args.command)()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
+        print("ERROR: " + str(error), file=sys.stderr)
+        sys.exit(1)
