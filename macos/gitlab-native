@@ -305,7 +305,7 @@ class Instance:
                     require(not target.exists(), "Refusing to replace " + str(target))
                     target.symlink_to(source)
                 require(target.resolve() == source, "Unexpected shell config link")
-            self.command(["gmake", "make_necessary_dirs", "build"], stage, dest)
+            self.command(["gmake", "CGO_ENABLED=0", "make_necessary_dirs", "build"], stage, dest)
             self.native(dest / "bin/gitlab-shell")
         elif stage == "gitaly":
             dest = self.clone_component("gitaly", "gitaly", "GITALY_SERVER_VERSION")

@@ -85,3 +85,5 @@ This updates the **installer only**. No stable versioned formula or supported in
 - No tested backup restore, automatic service upgrades, or stable Homebrew release.
 - Upstream support guide: https://docs.gitlab.com/install/self_compiled/
 - Previous experimental implementation: https://github.com/xarpen/gitlab-macos (migration source only, not used at runtime).
+
+GitLab Shell is built with `CGO_ENABLED=0` on macOS to avoid the incompatible system GSSAPI headers; Kerberos/GSSAPI authentication is disabled in this experimental build. For an existing pre-init instance already repaired for lipo, run `python3.13 "$(brew --prefix gitlab-native)/libexec/macos/repair_shell.py" ~/.gitlab-native` and resume using its retained installer. The repair checks the old fingerprint and does not modify database state.
