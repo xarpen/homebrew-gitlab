@@ -61,7 +61,7 @@ Dir.mktmpdir('gl-native-config-') do |root|
   uploads = File.join(root, 'data/public/uploads')
   public_uploads = File.join(app, 'public/uploads')
   assert(prod.dig('uploads', 'storage_path') == File.join(root, 'data/public'), 'unexpected uploads storage')
-  assert(File.symlink?(public_uploads) && File.realpath(public_uploads) == uploads, 'uploads link must target private storage')
+  assert(File.symlink?(public_uploads) && File.realpath(public_uploads) == File.realpath(uploads), 'uploads link must target private storage')
   assert((File.stat(public_uploads).mode & 0o777) == 0o700, 'uploads permissions')
   assert((File.stat(File.join(public_uploads, 'tmp')).mode & 0o777) == 0o700, 'tmp uploads permissions')
   db = YAML.safe_load_file(File.join(config, 'database.yml')).fetch('production')
