@@ -98,11 +98,11 @@ jobs:
           python-version: "3.13"
       - run: |
           brew tap xarpen/gitlab
-          brew install --HEAD xarpen/gitlab/gitlab-native
-          brew test xarpen/gitlab/gitlab-native
+          brew install --HEAD xarpen/gitlab/gitlab
+          brew test xarpen/gitlab/gitlab
           expected=$(PYTHONPATH=macos python3 -c 'from native_source import installer_digest; print(installer_digest("."))')
           gitlab version
           gitlab version | grep -Fx "Installer SHA256: $expected"
           test "$(gitlab-native version)" = "$(gitlab version)"
-          test ! -e "$(brew --prefix gitlab-native)/libexec/.git"
-          test ! -e "$(brew --prefix gitlab-native)/libexec/Gemfile"
+          test ! -e "$(brew --prefix gitlab)/libexec/.git"
+          test ! -e "$(brew --prefix gitlab)/libexec/Gemfile"

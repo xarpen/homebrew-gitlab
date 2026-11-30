@@ -112,7 +112,7 @@ def doctor():
     ):
         version = capture(args, env)
         print(name + ": " + version)
-        require(supported(name, version), "Unsupported or unpatched " + name + "; see macos/README.md")
+        require(supported(name, version), "Unsupported or unpatched " + name + "; see the README")
     require(capture(["go", "env", "GOHOSTOS", "GOHOSTARCH"], env).splitlines() == ["darwin", "amd64"],
             "Go must run natively on Intel macOS")
     require("GNU Make" in capture(["gmake", "--version"], env), "GNU Make required")
@@ -543,6 +543,18 @@ class Instance:
             except subprocess.CalledProcessError:
                 errors.append(service)
         require(not errors, "Could not stop: " + ", ".join(errors))
+        self.wait_stopped()
+
+    def wait_stopped(self):
+        # launchctl bootout can return before the process has finished exiting.
+        # Never race the next PostgreSQL startup or remove postmaster.pid ourselves.
+        self.wait_for("service shutdown", lambda: not any(self.loaded(s) for s in SERVICES)
+                      and not (self.data / "postgres/postmaster.pid").exists())
+
+    def restart(self):
+        self.require_current_revision()
+        self.stop()
+        self.start()
 
     def status(self):
         for name in SERVICES:
@@ -568,11 +580,11 @@ class Instance:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--instance", default="~/.gitlab-native",
+    parser = argparse.ArgumentParser(prog="gitlab", description=__doc__)
+    parser.add_argument("--instance", default="~/.gitlab",
                         help="private instance directory; use a new path for each source revision")
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("version", "report", "doctor", "prepare", "install", "resume", "init", "assets", "start", "stop", "status", "check", "backup"):
+    for command in ("version", "report", "doctor", "prepare", "install", "resume", "init", "assets", "start", "stop", "restart", "status", "check", "backup"):
         sub.add_parser(command)
     plan = sub.add_parser("plan-upgrade", help="Read-only upgrade path to the packaged version")
     plan.add_argument("installed_version", help="Existing stable GitLab version X.Y.Z")

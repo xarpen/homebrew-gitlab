@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from repair_postgres import revisions, verify_init_log
 
-CLI = Path(__file__).resolve().parents[1] / 'gitlab-native'
+CLI = Path(__file__).resolve().parents[1] / 'gitlab'
 Instance = runpy.run_path(str(CLI))['Instance']
 
 

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Dispatch GitLab commands to the installer retained by each private instance."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / 'macos'))
+from native_source import installer_digest, load_lock
+
+RUNTIME = ROOT / 'macos/gitlab'
+PACKAGE_COMMANDS = {'version', 'doctor', 'plan-upgrade'}
+NEW_COMMANDS = {'prepare', 'install'}
+INSTANCE_COMMANDS = {'build', 'init', 'assets', 'start', 'stop', 'restart',
+                     'status', 'check', 'backup', 'resume'}
+
+
+def present(path):
+    return path.exists() or path.is_symlink()
+
+
+def default_instance(home):
+    current, legacy = home / '.gitlab', home / '.gitlab-native'
+    if present(current) and present(legacy):
+        raise ValueError('Both ~/.gitlab and ~/.gitlab-native exist; specify --instance')
+    return legacy if present(legacy) else current
+
+
+def retained_runtime(root):
+    for path in (root, root / 'installer', root / 'installer/macos'):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Unexpected instance directory: ' + str(path))
+    if root.stat().st_mode & 0o077:
+        raise ValueError('Instance directory must be private')
+    meta = root / 'instance.json'
+    info = meta.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('Invalid instance metadata')
+    metadata = json.loads(meta.read_text())
+    installer = root / 'installer'
+    lock = load_lock(installer)
+    if (metadata.get('root') != str(root) or metadata.get('uid') != os.getuid()
+            or metadata.get('upstream_commit') != lock['commit']
+            or metadata.get('version') != lock['version']
+            or metadata.get('revision') != installer_digest(installer)):
+        raise ValueError('Instance metadata or installer fingerprint mismatch')
+    paths = [installer / 'macos' / name for name in ('gitlab', 'gitlab-native')]
+    paths = [path for path in paths if present(path)]
+    if len(paths) != 1 or not paths[0].is_file() or paths[0].is_symlink():
+        raise ValueError('Expected one retained runtime executable')
+    return paths[0]
+
+
+def execute(runtime, args):
+    os.execv(sys.executable, [sys.executable, '-B', str(runtime), *args])
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('--instance')
+    options, args = parser.parse_known_args()
+    command = args[0] if args else ''
+    if command in PACKAGE_COMMANDS or not command or command.startswith('-'):
+        execute(RUNTIME, args)
+    runtime = runpy.run_path(str(RUNTIME))
+    root = runtime['safe_root'](options.instance or default_instance(Path.home()))
+    instance_args = ['--instance', str(root)]
+    if command in NEW_COMMANDS or command == 'report' or command not in INSTANCE_COMMANDS:
+        execute(RUNTIME, instance_args + args)
+    saved = retained_runtime(root)
+    if command == 'restart' and saved.name == 'gitlab-native':
+        if args != ['restart']:
+            raise ValueError('Usage: gitlab [--instance PATH] restart')
+        subprocess.run([sys.executable, '-B', str(saved), *instance_args, 'stop'], check=True)
+        runtime['Instance'](root).wait_stopped()
+        execute(saved, instance_args + ['start'])
+    elif command == 'stop' and saved.name == 'gitlab-native' and args == ['stop']:
+        subprocess.run([sys.executable, '-B', str(saved), *instance_args, 'stop'], check=True)
+        runtime['Instance'](root).wait_stopped()
+    else:
+        execute(saved, instance_args + args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print('ERROR: ' + str(error), file=sys.stderr)
+        sys.exit(1)

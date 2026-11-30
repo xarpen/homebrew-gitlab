@@ -4,7 +4,7 @@ import unittest
 
 from repair_schema import STATE, archive_attempt, patched_code, verify_failed_log
 
-CLI = Path(__file__).resolve().parents[1] / 'gitlab-native'
+CLI = Path(__file__).resolve().parents[1] / 'gitlab'
 FAILED = (
     '+ initdb -D /tmp/db\n'
     '+ bundle exec rake gitlab:setup\n'
