@@ -18,17 +18,19 @@ Requires an Intel Mac running macOS 15, Xcode Command Line Tools, an Intel-compa
 ```sh
 brew tap xarpen/gitlab
 brew install --HEAD xarpen/gitlab/gitlab-native
-gitlab-native version
+gitlab version
 brew bundle --no-upgrade --file="$(brew --prefix gitlab-native)/libexec/macos/Brewfile"
-gitlab-native doctor
+gitlab doctor
 ```
+
+The installed command is `gitlab`; `gitlab-native` remains a compatibility alias. The formula is still named `gitlab-native`, and existing instance directories and saved installer copies are unchanged.
 
 Review the Brewfile and dependency failures. The preflight requires patched Ruby 3.4.12+ in the 3.4 series, Go 1.26.10+ or 1.27.3+ in their respective series, Node 22.23+ in the 22 series, Git 2.51+, Yarn 1.22.x, and PostgreSQL 17. The upstream release documentation describes these requirements. Intel Homebrew bottles and current versions may not be available; do not bypass security/toolchain checks.
 
 From a logged-in GUI Terminal session:
 
 ```sh
-gitlab-native install
+gitlab install
 ```
 
 This creates a fresh private test instance at `~/.gitlab-native`, fetches GitLab, builds components, installs gems and assets, initializes its own database and starts launchd user jobs. It never runs sudo, binds HTTP only to http://127.0.0.1:8929 and does not modify system SSH. Initial root password: `~/.gitlab-native/initial-root-password` (private; never share).
@@ -36,21 +38,21 @@ This creates a fresh private test instance at `~/.gitlab-native`, fetches GitLab
 For staged testing (instead of install):
 
 ```sh
-gitlab-native prepare
-gitlab-native build --component workhorse
-gitlab-native build --component shell
-gitlab-native build --component gitaly
-gitlab-native build --component gems
-gitlab-native build --component yarn
-gitlab-native init
-gitlab-native assets
-gitlab-native start
-gitlab-native check
+gitlab prepare
+gitlab build --component workhorse
+gitlab build --component shell
+gitlab build --component gitaly
+gitlab build --component gems
+gitlab build --component yarn
+gitlab init
+gitlab assets
+gitlab start
+gitlab check
 ```
 
-Use `gitlab-native resume` after a dependency or build failure with the same installer fingerprint. A failed database initialization deliberately blocks repeated reset attempts. Use a new test path, not an existing database. For each different source revision use a fresh nonexistent short directory, e.g. `gitlab-native --instance ~/.gl-test2 install`; use the same --instance option for all subsequent commands. Stop other instances before using port 8929.
+Use `gitlab resume` after a dependency or build failure with the same installer fingerprint. A failed database initialization deliberately blocks repeated reset attempts. Use a new test path, not an existing database. For each different source revision use a fresh nonexistent short directory, e.g. `gitlab --instance ~/.gl-test2 install`; use the same --instance option for all subsequent commands. Stop other instances before using port 8929.
 
-`gitlab-native status`, `gitlab-native stop`, `gitlab-native report` (metadata only), and `gitlab-native backup` are available. Logs are in INSTANCE/logs. Review and redact logs before sharing. Do not share configuration secrets, initial passwords, database files or repository data. Backup restore has not been tested.
+`gitlab status`, `gitlab stop`, `gitlab report` (metadata only), and `gitlab backup` are available. Logs are in INSTANCE/logs. Review and redact logs before sharing. Do not share configuration secrets, initial passwords, database files or repository data. Backup restore has not been tested.
 
 ## Development and checks
 
@@ -70,8 +72,8 @@ The offline portable tests cover source-lock validation, local Git tag fetching,
 ```sh
 brew update
 brew upgrade --fetch-HEAD xarpen/gitlab/gitlab-native
-gitlab-native version
-gitlab-native plan-upgrade 19.6.2
+gitlab version
+gitlab plan-upgrade 19.6.2
 ```
 
 This updates the **installer only**. No stable versioned formula or supported in-place upgrade exists yet. The planner uses the cached upstream `config/upgrade_path.yml` from the locked commit and is advisory; verify latest patches and migration status in the official upgrade documentation. Existing instances retain their own scripts at INSTANCE/installer/macos/gitlab-native; use that copy to operate an old instance. Never automatically migrate or reset a database.

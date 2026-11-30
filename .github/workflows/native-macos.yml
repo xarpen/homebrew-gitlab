@@ -101,7 +101,8 @@ jobs:
           brew install --HEAD xarpen/gitlab/gitlab-native
           brew test xarpen/gitlab/gitlab-native
           expected=$(PYTHONPATH=macos python3 -c 'from native_source import installer_digest; print(installer_digest("."))')
-          gitlab-native version
-          gitlab-native version | grep -Fx "Installer SHA256: $expected"
+          gitlab version
+          gitlab version | grep -Fx "Installer SHA256: $expected"
+          test "$(gitlab-native version)" = "$(gitlab version)"
           test ! -e "$(brew --prefix gitlab-native)/libexec/.git"
           test ! -e "$(brew --prefix gitlab-native)/libexec/Gemfile"
