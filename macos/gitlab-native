@@ -375,8 +375,13 @@ class Instance:
         keys = ("PATH", "HOME", "TMPDIR", "GEM_HOME", "GEM_PATH", "BUNDLE_GEMFILE",
                 "BUNDLE_PATH", "BUNDLE_WITHOUT", "BUNDLE_DEPLOYMENT", "RAILS_ENV",
                 "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "PGPASSFILE")
+        service_env = {k: env[k] for k in keys}
+        if name == "postgres":
+            # macOS libintl can start threads when no locale is set.
+            # The private cluster was initialized with --locale=C.
+            service_env.update(LANG="C", LC_ALL="C")
         return {"Label": self.full_label(name), "ProgramArguments": argv,
-                "WorkingDirectory": str(self.app), "EnvironmentVariables": {k: env[k] for k in keys},
+                "WorkingDirectory": str(self.app), "EnvironmentVariables": service_env,
                 "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "Umask": 63,
                 "StandardOutPath": str(self.logs / (name + ".stdout.log")),
                 "StandardErrorPath": str(self.logs / (name + ".stderr.log"))}
@@ -411,7 +416,8 @@ class Instance:
         return True
 
     def postgres_ready(self):
-        return subprocess.run(["pg_isready", "-h", str(self.run_dir), "-p", DB_PORT],
+        return subprocess.run(["pg_isready", "-h", str(self.run_dir), "-p", DB_PORT,
+                               "-U", self.user, "-d", "postgres", "-t", "1"],
                               env=self.runtime_env(), stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL).returncode == 0
 
@@ -432,26 +438,51 @@ class Instance:
     def rake(self, task, stage, extra=None):
         self.command(["bundle", "exec", "rake", task], stage, extra=extra)
 
+    def verify_empty_cluster(self):
+        # Connect to our Unix socket only; never reset an existing application DB.
+        args = ["psql", "-X", "--no-password", "-h", self.run_dir, "-p", DB_PORT,
+                "-U", self.user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At"]
+        env = self.runtime_env()
+        actual = capture([*args, "-c", "SHOW data_directory"], env)
+        require(Path(actual).resolve() == (self.data / "postgres").resolve(),
+                "Unexpected PostgreSQL data directory.")
+        require(not capture([*args, "-c", "SHOW listen_addresses"], env),
+                "PostgreSQL must not listen on TCP.")
+        databases = capture([*args, "-c", "SELECT datname FROM pg_database ORDER BY datname"], env)
+        require(set(databases.splitlines()) == {"postgres", "template0", "template1"},
+                "Cluster contains additional databases. Refusing to run gitlab:setup.")
+
     def init(self):
         self.require_current_revision()
         require(all(self.marked("built-" + s) for s in STAGES), "Complete build first.")
         self.ensure_no_jobs()
-        require(not self.marked("init-attempted") and not (self.data / "postgres").exists(),
-                "Database initialization already attempted. Refusing to reset any existing data.")
-        self.mark("init-attempted")
-        self.command(initdb_args(self.data, self.user), "init")
+        require(not self.marked("initialized") and not self.marked("setup-attempted") and
+                not (self.root / "initial-root-password").exists(),
+                "GitLab database setup already attempted. Refusing to reset existing data.")
+        if not self.marked("pg-cluster-created"):
+            require(not self.marked("init-attempted") and not (self.data / "postgres").exists(),
+                    "Cluster initialization incomplete or from an older installer. Refusing to overwrite.")
+            self.mark("init-attempted")
+            self.command(initdb_args(self.data, self.user), "init", extra={"LC_ALL": "C", "LANG": "C"})
+            self.mark("pg-cluster-created")
+        require(self.marked("init-attempted") and
+                (self.data / "postgres/PG_VERSION").read_text().strip() == "17",
+                "Expected the private PostgreSQL 17 cluster.")
         try:
             self.start_backend()
+            self.verify_empty_cluster()
             args = ["-h", self.run_dir, "-p", DB_PORT, "-U", self.user]
             # Upstream gitlab:setup resets the database; install extensions in
             # template1 of this private cluster so they survive recreation.
             for extension in ("pg_trgm", "btree_gist", "plpgsql"):
                 self.command(["psql", *args, "-d", "template1", "-v", "ON_ERROR_STOP=1",
                               "-c", "CREATE EXTENSION IF NOT EXISTS " + extension], "init")
+            # Everything before this marker may be retried, but never retry
+            # createdb or the destructive GitLab setup task automatically.
+            self.mark("setup-attempted")
             self.command(["createdb", *args, "gitlabhq_production"], "init")
             password = secrets.token_urlsafe(24)
             private_write(self.root / "initial-root-password", password + "\n")
-            # gitlab:setup resets the DB. It must NEVER run against an existing instance.
             self.rake("gitlab:setup", "init", {"force": "yes", "GITLAB_ROOT_PASSWORD": password})
             self.mark("initialized")
         finally:

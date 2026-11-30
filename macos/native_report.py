@@ -7,7 +7,7 @@ import shutil
 import stat
 
 STAGES = ('workhorse', 'shell', 'gitaly', 'gems', 'yarn')
-MARKERS = tuple('built-' + stage for stage in STAGES) + ('init-attempted', 'initialized', 'assets')
+MARKERS = tuple('built-' + stage for stage in STAGES) + ('init-attempted', 'pg-cluster-created', 'setup-attempted', 'initialized', 'assets')
 SERVICES = ('postgres', 'redis', 'gitaly', 'puma', 'sidekiq', 'workhorse')
 LOGS = ('configure', 'workhorse', 'shell', 'gitaly', 'binaries', 'gems', 'yarn', 'init', 'assets', 'check', 'backup')
 

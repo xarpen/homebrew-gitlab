@@ -87,3 +87,7 @@ This updates the **installer only**. No stable versioned formula or supported in
 - Previous experimental implementation: https://github.com/xarpen/gitlab-macos (migration source only, not used at runtime).
 
 GitLab Shell is built with `CGO_ENABLED=0` on macOS to avoid the incompatible system GSSAPI headers; Kerberos/GSSAPI authentication is disabled in this experimental build. For an existing pre-init instance already repaired for lipo, run `python3.13 "$(brew --prefix gitlab-native)/libexec/macos/repair_shell.py" ~/.gitlab-native` and resume using its retained installer. The repair checks the old fingerprint and does not modify database state.
+
+### PostgreSQL startup recovery
+
+macOS launchd must supply a valid locale to PostgreSQL; its private cluster uses `LC_ALL=C`. An initdb-complete checkpoint permits retries of backend startup before the GitLab database exists. The separate setup-attempted marker prevents retries of destructive database setup. Legacy instances stopped immediately after successful initdb can be repaired using `macos/repair_postgres.py` from the updated tap after stopping the retained instance. The repair validates the original installer fingerprint, private paths, source pin and init log; the installer checks the running private cluster has only the three default databases before setup. Never manually remove initialization markers.
