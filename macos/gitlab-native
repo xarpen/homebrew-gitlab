@@ -282,7 +282,7 @@ class Instance:
 
     def native(self, binary):
         require(binary.is_file() and os.access(binary, os.X_OK), "Missing binary: " + str(binary))
-        self.command(["lipo", "-verify_arch", "x86_64", binary], "binaries")
+        self.command(["lipo", binary, "-verify_arch", "x86_64"], "binaries")
 
     def build_stage(self, stage):
         if self.marked("built-" + stage):

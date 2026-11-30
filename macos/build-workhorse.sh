@@ -14,7 +14,7 @@ export GOOS=darwin GOARCH=amd64
 for name in gitlab-workhorse gitlab-resize-image gitlab-zip-cat gitlab-zip-metadata; do
   binary="$stage/install/bin/$name"
   [[ -x "$binary" ]] || die "Missing executable: $binary"
-  lipo -verify_arch x86_64 "$binary" || die "Not an x86_64 Mach-O binary: $binary"
+  lipo "$binary" -verify_arch x86_64 || die "Not an x86_64 Mach-O binary: $binary"
 done
 "$stage/install/bin/gitlab-workhorse" -version
 printf 'Built native Workhorse binaries: %s/install/bin\n' "$stage"
