@@ -336,7 +336,8 @@ class Instance:
     def service_args(self):
         return {
             "postgres": ["postgres", "-D", self.data / "postgres", "-h", "", "-k", self.run_dir,
-                         "-p", DB_PORT, "-c", "unix_socket_permissions=0700"],
+                         "-p", DB_PORT, "-c", "unix_socket_permissions=0700",
+                         "-c", "max_locks_per_transaction=512"],
             "redis": ["redis-server", self.root / "redis.conf"],
             "gitaly": [self.root / "gitaly/_build/bin/gitaly", self.root / "gitaly.toml"],
             "puma": ["bundle", "exec", "puma", "--config", self.app / "config/puma.rb",
