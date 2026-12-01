@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from lan_proxy import caddyfile, endpoint, read_state, render_gitlab_yaml, url
+from lan_proxy import caddyfile, endpoint, proxy_ready, read_state, render_gitlab_yaml, url
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +21,18 @@ class LanProxyTests(unittest.TestCase):
         for port in (80, 0, 65536, '8080', True):
             with self.assertRaises(ValueError):
                 endpoint('10.0.0.1', port)
+
+    def test_probe_uses_public_sign_in_not_monitoring_endpoint(self):
+        state = endpoint('192.168.8.100', 8080)
+        with patch('lan_proxy.urllib.request.build_opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 200
+            response.geturl.return_value = url(state) + '/users/sign_in'
+            self.assertTrue(proxy_ready(state))
+            opener.return_value.open.assert_called_once_with(
+                url(state) + '/users/sign_in', timeout=3)
+            response.geturl.return_value = 'http://127.0.0.1:8929/users/sign_in'
+            self.assertFalse(proxy_ready(state))
 
     def test_config_and_state(self):
         state = endpoint('172.16.5.10', 8080)

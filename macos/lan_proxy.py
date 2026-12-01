@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import urllib.request
+import urllib.error
 
 PRIVATE_LANS = tuple(ipaddress.ip_network(n) for n in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
@@ -108,7 +109,10 @@ def stop_proxy(instance):
 
 def proxy_ready(state):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(url(state) + '/-/readiness?all=1', timeout=3) as response:
+    # The upstream monitoring endpoint is restricted to loopback clients.
+    # Backend readiness has already been checked directly by the retained runtime.
+    # Verify the public web entry point without expanding the monitoring allowlist.
+    with opener.open(url(state) + '/users/sign_in', timeout=3) as response:
         return response.status == 200 and response.geturl().startswith(url(state) + '/')
 
 
@@ -132,9 +136,27 @@ def start_proxy(instance):
         write_atomic(path, plistlib.dumps(agent))
         subprocess.run(['/usr/bin/plutil', '-lint', str(path)], check=True)
         subprocess.run(['/bin/launchctl', 'bootstrap', instance.domain, str(path)], check=True)
+    last_probe = 'not attempted'
+
+    def ready():
+        nonlocal last_probe
+        job = instance.job_state('caddy')
+        if job != 'running':
+            last_probe = 'launchd state: ' + job
+            return False
+        try:
+            result = proxy_ready(state)
+            last_probe = 'HTTP response did not match the configured LAN URL'
+            return result
+        except (OSError, urllib.error.URLError) as error:
+            last_probe = str(error)
+            return False
+
     try:
-        instance.wait_for('LAN proxy readiness', lambda: instance.job_state('caddy') == 'running'
-                          and proxy_ready(state), 45)
+        instance.wait_for('LAN proxy readiness', ready, 45)
+    except RuntimeError as error:
+        stop_proxy(instance)
+        raise RuntimeError(str(error) + '; last LAN probe: ' + last_probe) from error
     except BaseException:
         stop_proxy(instance)
         raise
