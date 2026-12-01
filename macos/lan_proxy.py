@@ -1,6 +1,7 @@
-"""Optional, instance-local Caddy HTTP proxy for trusted IPv4 LANs."""
+"""Optional instance-local Caddy proxy: private HTTP or domain HTTPS."""
 import argparse
 import ipaddress
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ PRIVATE_LANS = tuple(ipaddress.ip_network(n) for n in
 WEB = ('workhorse', 'sidekiq', 'puma')
 STATE = 'lan.json'
 CONFIG = 'Caddyfile'
+HTTPS_PORT = 8443
 
 
 def endpoint(address, port):
@@ -28,6 +30,31 @@ def endpoint(address, port):
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('Choose an unprivileged TCP port (1024-65535)')
     return {'address': str(ip), 'port': port}
+
+
+def domain_endpoint(address, port, domain):
+    state = endpoint(address, port)
+    if not isinstance(domain, str):
+        raise ValueError('Expected a public DNS hostname')
+    domain = domain.lower()
+    labels = domain.split('.')
+    if (len(domain) > 253 or len(labels) < 2
+            or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                   for label in labels)
+            or not re.search('[a-z]', labels[-1])
+            or labels[-1] in {'localhost', 'local', 'internal', 'test', 'invalid', 'example', 'onion'}
+            or domain.endswith('.home.arpa')):
+        raise ValueError('Expected a public DNS hostname without scheme, port or wildcard')
+    if port == HTTPS_PORT:
+        raise ValueError('HTTP and HTTPS listeners must use different ports')
+    return dict(state, domain=domain)
+
+
+def listeners(state):
+    result = {(state['address'], state['port'])}
+    if 'domain' in state:
+        result.add((state['address'], HTTPS_PORT))
+    return result
 
 
 def lan_address():
@@ -40,10 +67,22 @@ def lan_address():
 
 
 def url(state):
+    if 'domain' in state:
+        return 'https://' + state['domain']
     return 'http://{address}:{port}'.format(**state)
 
 
 def caddyfile(state):
+    if 'domain' in state:
+        # Explicit HTTP site ensures the redirect listener inherits the LAN bind.
+        # The internal ports are NAT targets, not part of the canonical URL.
+        return ('{\n\tadmin off\n\thttp_port ' + str(state['port'])
+                + '\n\thttps_port ' + str(HTTPS_PORT)
+                + '\n\tdefault_bind ' + state['address']
+                + '\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n'
+                + state['domain'] + ' {\n\treverse_proxy 127.0.0.1:8929\n}\n\n'
+                + 'http://' + state['domain'] + ' {\n\tredir '
+                + url(state) + '{uri} permanent\n}\n')
     return ('{\n\tadmin off\n\tauto_https off\n}\n\n'
             + url(state) + ' {\n\tbind ' + state['address']
             + '\n\treverse_proxy 127.0.0.1:8929\n}\n')
@@ -61,9 +100,14 @@ def read_state(root):
     if not path.exists() and not path.is_symlink():
         return None
     state = json.loads(owned_file(path))
-    if not isinstance(state, dict) or set(state) != {'address', 'port'}:
-        raise ValueError('Invalid LAN configuration')
-    state = endpoint(state['address'], state['port'])
+    if not isinstance(state, dict):
+        raise ValueError('Invalid proxy configuration')
+    if set(state) == {'address', 'port'}:
+        state = endpoint(state['address'], state['port'])
+    elif set(state) == {'address', 'port', 'domain'}:
+        state = domain_endpoint(state['address'], state['port'], state['domain'])
+    else:
+        raise ValueError('Invalid proxy configuration')
     if owned_file(root / CONFIG).decode() != caddyfile(state):
         raise ValueError('Caddyfile differs from managed LAN configuration')
     return state
@@ -108,12 +152,48 @@ def stop_proxy(instance):
 
 
 def proxy_ready(state):
+    if 'domain' in state:
+        # Check HTTP locally without following redirects through public DNS/NAT.
+        # ACME issuance can be pending until the router forwards both ports.
+        conn = http.client.HTTPConnection(state['address'], state['port'], timeout=3)
+        try:
+            conn.request('GET', '/users/sign_in', headers={'Host': state['domain']})
+            with conn.getresponse() as response:
+                return (response.status in (301, 308)
+                        and response.getheader('Location') == url(state) + '/users/sign_in'
+                        and tcp_open(HTTPS_PORT, state['address']))
+        finally:
+            conn.close()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     # The upstream monitoring endpoint is restricted to loopback clients.
     # Backend readiness has already been checked directly by the retained runtime.
     # Verify the public web entry point without expanding the monitoring allowlist.
     with opener.open(url(state) + '/users/sign_in', timeout=3) as response:
         return response.status == 200 and response.geturl().startswith(url(state) + '/')
+
+
+def https_ready(state):
+    """Check real TLS and the sign-in page locally, preserving public Host/SNI."""
+    domain = state['domain']
+    result = subprocess.run(
+        ['/usr/bin/curl', '-q', '--noproxy', '*', '--max-time', '5',
+         '--connect-to', f"{domain}:443:{state['address']}:{HTTPS_PORT}",
+         '--silent', '--show-error', '--output', '/dev/null',
+         '--write-out', '%{http_code}', url(state) + '/users/sign_in'],
+        capture_output=True, text=True)
+    return result.returncode == 0 and result.stdout == '200'
+
+
+def show_endpoint(state):
+    if 'domain' in state:
+        print('GitLab HTTPS URL: ' + url(state))
+        print('Router TCP forwarding: 80 -> {}:{}, 443 -> {}:{}'.format(
+            state['address'], state['port'], state['address'], HTTPS_PORT))
+        print('Local trusted HTTPS probe: ' + ('OK' if https_ready(state) else
+              'pending or unverified; check ACME/DNS/forwarding and caddy.stderr.log'))
+        print('External reachability is not verified by this local probe.')
+    else:
+        print('LAN GitLab: ' + url(state))
 
 
 def start_proxy(instance):
@@ -146,42 +226,47 @@ def start_proxy(instance):
             return False
         try:
             result = proxy_ready(state)
-            last_probe = 'HTTP response did not match the configured LAN URL'
+            last_probe = 'HTTP response or listener did not match the configured proxy'
             return result
-        except (OSError, urllib.error.URLError) as error:
+        except (OSError, http.client.HTTPException, urllib.error.URLError) as error:
             last_probe = str(error)
             return False
 
     try:
-        instance.wait_for('LAN proxy readiness', ready, 45)
+        instance.wait_for('Caddy proxy readiness', ready, 45)
     except RuntimeError as error:
         stop_proxy(instance)
         raise RuntimeError(str(error) + '; last LAN probe: ' + last_probe) from error
     except BaseException:
         stop_proxy(instance)
         raise
-    print('LAN GitLab: ' + url(state))
+    show_endpoint(state)
 
 
 def status_proxy(instance):
     state = read_state(instance.root)
     if state:
         print('caddy: ' + instance.job_state('caddy'))
-        print('LAN URL: ' + url(state))
+        if instance.job_state('caddy') == 'running':
+            show_endpoint(state)
+        else:
+            print('Configured URL: ' + url(state))
 
 
 def render_gitlab_yaml(instance, script, original, state):
     ruby = shutil.which('ruby', path=instance.runtime_env()['PATH'])
     if not ruby:
         raise RuntimeError('Ruby is required to configure GitLab')
-    return subprocess.check_output([ruby, str(script), state['address'], str(state['port'])],
-                                   input=original, env=instance.runtime_env(), cwd=instance.app)
+    args = [ruby, str(script), state['address'], str(state['port'])]
+    if 'domain' in state:
+        args.append(state['domain'])
+    return subprocess.check_output(args, input=original, env=instance.runtime_env(), cwd=instance.app)
 
 
-def tcp_open(port):
+def tcp_open(port, address='127.0.0.1'):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
         client.settimeout(0.5)
-        return client.connect_ex(('127.0.0.1', port)) == 0
+        return client.connect_ex((address, port)) == 0
 
 
 def puma_open(instance):
@@ -193,12 +278,15 @@ def puma_open(instance):
 
 def configure(instance, saved, args, run_saved):
     parser = argparse.ArgumentParser(prog='gitlab configure')
-    parser.add_argument('--lan', action='store_true', required=True,
-                        help='Enable HTTP on a trusted private LAN')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--lan', action='store_true', help='Enable HTTP on a trusted private LAN')
+    mode.add_argument('--domain', help='Public DNS hostname for automatic HTTPS')
     parser.add_argument('--address', help='LAN IPv4 address (default: Ethernet/Wi-Fi default route)')
-    parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--port', type=int, default=8080, help='Local HTTP listener (default 8080)')
     opts = parser.parse_args(args)
-    state = endpoint(opts.address or lan_address(), opts.port)
+    address = opts.address or lan_address()
+    state = (domain_endpoint(address, opts.port, opts.domain) if opts.domain
+             else endpoint(address, opts.port))
     root = instance.root
     with instance.lock():
         if not instance.marked('initialized') or not instance.marked('assets'):
@@ -207,9 +295,12 @@ def configure(instance, saved, args, run_saved):
         # Check this address actually belongs to the Mac; don't bind all interfaces.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind((state['address'], 0))
-        if previous != state:
+        # When switching LAN to HTTPS, our own running Caddy may already own
+        # the HTTP listener. Only exempt endpoints belonging to that service.
+        occupied = listeners(previous) if previous and instance.loaded('caddy') else set()
+        for address, port in sorted(listeners(state) - occupied):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind((state['address'], state['port']))
+                probe.bind((address, port))
         validate_config(instance, state)
         config = root / 'app/config/gitlab.yml'
         original = owned_file(config)

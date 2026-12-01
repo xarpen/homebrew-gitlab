@@ -40,7 +40,20 @@ This detects the private IPv4 address of the default Ethernet/Wi-Fi interface, u
 
 Open the printed LAN URL (HTTP on port 8080 by default). To choose an address or port explicitly, use `gitlab configure --lan --address 192.168.8.100 --port 8080` with the Mac's actual address. Reserve a stable IP in your router. Workhorse remains on 127.0.0.1:8929; Caddy binds only the selected IPv4 address. The Caddy admin API and automatic HTTPS are disabled for this HTTP-only configuration. Caddy is managed by the instance launcher alongside the other services, not by `brew services`. Use the installed `gitlab` command for start, stop, restart and status.
 
-HTTP exposes credentials and traffic to the local network. Use only on a trusted LAN, do not forward this port from the internet, and do not use it for production. Public HTTPS and disabling/reverting managed LAN configuration are not yet automated. If a setup fails after configuration is written, inspect the service logs and the saved configuration backup before making further changes.
+HTTP exposes credentials and traffic to the local network. Use only on a trusted LAN, do not forward this port from the internet, and do not use it for production. Use the domain configuration below for HTTPS. Switching back with `gitlab configure --lan` restores an HTTP-only proxy; remove public forwarding rules first. If a setup fails after configuration is written, inspect the service logs and the saved configuration backup before making further changes.
+
+## Experimental domain HTTPS
+
+Prefer a VPN or private tunnel until the native port has passed full integration and security testing. If you choose public access, first install current security updates, disable public sign-ups, use strong unique passwords and MFA, isolate the server network, and verify backups. Do not enable router remote administration.
+
+```sh
+gitlab configure --domain gitlab.example.com
+gitlab status
+```
+
+Use your own public DNS or DDNS hostname. The command sets the canonical URL to HTTPS on port 443 and replaces the previous LAN HTTP proxy with a domain-only Caddy configuration. Caddy runs without root on the Mac's selected LAN IPv4 address, on HTTP port 8080 and HTTPS port 8443. Reserve that address in DHCP. For automatic certificate issuance, public DNS must point at your router's public IP and the router must forward TCP 80 to the Mac's port 8080 and TCP 443 to port 8443. Do not forward Workhorse, database, SSH, or management ports. An existing WAN IPv6 record also needs a working, appropriately restricted IPv6 deployment; remove stale AAAA records.
+
+Startup checks the local HTTP redirect and HTTPS listener without waiting for ACME issuance. `gitlab status` separately attempts a trusted TLS/sign-in check directly against the LAN address, with the public hostname and port preserved. A pending check does not prove external reachability. Inspect `logs/caddy.stderr.log` if certificate issuance fails. Test the canonical HTTPS URL from a separate network, such as a mobile phone with Wi-Fi off. LAN use of the canonical URL requires working NAT loopback or equivalent routing to the translated HTTPS port. No plain HTTP GitLab access is provided in domain mode.
 
 ## Manage
 

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from lan_proxy import caddyfile, endpoint, proxy_ready, read_state, render_gitlab_yaml, url
+from lan_proxy import (caddyfile, domain_endpoint, endpoint, https_ready, listeners,
+                       proxy_ready, read_state, render_gitlab_yaml, url)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,6 +34,50 @@ class LanProxyTests(unittest.TestCase):
                 url(state) + '/users/sign_in', timeout=3)
             response.geturl.return_value = 'http://127.0.0.1:8929/users/sign_in'
             self.assertFalse(proxy_ready(state))
+
+    def test_domain_config(self):
+        state = domain_endpoint('192.168.8.100', 8080, 'Example.COM')
+        self.assertEqual(url(state), 'https://example.com')
+        self.assertEqual(listeners(state), {('192.168.8.100', 8080), ('192.168.8.100', 8443)})
+        text = caddyfile(state)
+        for line in ('http_port 8080', 'https_port 8443', 'default_bind 192.168.8.100',
+                     'example.com {', 'http://example.com {', 'redir https://example.com{uri} permanent',
+                     'reverse_proxy 127.0.0.1:8929', 'admin off'):
+            self.assertIn(line, text)
+        self.assertNotIn('auto_https off', text)
+        for domain in ('https://example.com', 'example.com:443', '*.example.com',
+                       '127.0.0.1', 'localhost', 'host.local', 'a..com', 'x.com\nadmin off'):
+            with self.assertRaises(ValueError):
+                domain_endpoint('192.168.8.100', 8080, domain)
+        with self.assertRaises(ValueError):
+            domain_endpoint('192.168.8.100', 8443, 'example.com')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'lan.json').write_text(json.dumps(state))
+            (root / 'Caddyfile').write_text(text)
+            self.assertEqual(read_state(root), state)
+
+    def test_domain_ready_before_certificate(self):
+        state = domain_endpoint('192.168.8.100', 8080, 'example.com')
+        with patch('lan_proxy.http.client.HTTPConnection') as connection, \
+             patch('lan_proxy.tcp_open', return_value=True):
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 308
+            response.getheader.return_value = 'https://example.com/users/sign_in'
+            self.assertTrue(proxy_ready(state))
+            connection.return_value.request.assert_called_once_with(
+                'GET', '/users/sign_in', headers={'Host': 'example.com'})
+            response.getheader.return_value = 'https://example.com:8443/users/sign_in'
+            self.assertFalse(proxy_ready(state))
+        with patch('lan_proxy.subprocess.run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '200'
+            self.assertTrue(https_ready(state))
+            args = run.call_args.args[0]
+            self.assertIn('example.com:443:192.168.8.100:8443', args)
+            self.assertNotIn('--insecure', args)
+            run.return_value.returncode = 60
+            self.assertFalse(https_ready(state))
 
     def test_config_and_state(self):
         state = endpoint('172.16.5.10', 8080)
@@ -81,6 +126,17 @@ class LanProxyTests(unittest.TestCase):
         self.assertIn('http://192.168.8.100:8080', value['gitlab']['action_cable_allowed_origins'])
         self.assertEqual(value['repositories']['storages']['default']['gitaly_address'],
                          'unix:/private/run/gitaly.sock')
+        https = render_gitlab_yaml(instance, ROOT / 'configure_lan.rb', updated,
+                                   domain_endpoint('192.168.8.100', 8080, 'example.com'))
+        secure = json.loads(subprocess.check_output(
+            ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.safe_load(STDIN.read))'],
+            input=https))['production']
+        self.assertEqual(secure['gitlab']['host'], 'example.com')
+        self.assertEqual(secure['gitlab']['port'], 443)
+        self.assertTrue(secure['gitlab']['https'])
+        self.assertIn('example.com', secure['gitlab']['allowed_hosts'])
+        self.assertIn('https://example.com', secure['gitlab']['action_cable_allowed_origins'])
+        self.assertEqual(secure['repositories'], value['repositories'])
 
 
 if __name__ == '__main__':
