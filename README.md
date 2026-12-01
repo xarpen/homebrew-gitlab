@@ -21,6 +21,27 @@ Open http://127.0.0.1:8929 and sign in as `root`. The initial password is in `~/
 
 Homebrew's `gitlab-gem` also installs a `gitlab` command and conflicts with this formula. If necessary, unlink it with `brew unlink gitlab-gem` before installing. It is a separate API client, not this server.
 
+## Optional LAN access
+
+For a new Homebrew installation, request the optional Caddy dependency:
+
+```sh
+brew install --HEAD --with-caddy xarpen/gitlab/gitlab
+```
+
+For an existing installation, update the installer as below and run:
+
+```sh
+brew install caddy
+gitlab configure --lan
+```
+
+This detects the private IPv4 address of the default Ethernet/Wi-Fi interface, updates the canonical GitLab URL and allowed hosts, and generates an instance-local Caddyfile. It reloads the web services without rebuilding GitLab or stopping the database when it is running. It starts the existing server if it was stopped. The previous configuration is retained in a private `lan-backup-*` directory.
+
+Open the printed LAN URL (HTTP on port 8080 by default). To choose an address or port explicitly, use `gitlab configure --lan --address 192.168.8.100 --port 8080` with the Mac's actual address. Reserve a stable IP in your router. Workhorse remains on 127.0.0.1:8929; Caddy binds only the selected IPv4 address. The Caddy admin API and automatic HTTPS are disabled for this HTTP-only configuration. Caddy is managed by the instance launcher alongside the other services, not by `brew services`. Use the installed `gitlab` command for start, stop, restart and status.
+
+HTTP exposes credentials and traffic to the local network. Use only on a trusted LAN, do not forward this port from the internet, and do not use it for production. Public HTTPS and disabling/reverting managed LAN configuration are not yet automated. If a setup fails after configuration is written, inspect the service logs and the saved configuration backup before making further changes.
+
 ## Manage
 
 ```sh
@@ -69,7 +90,7 @@ Portable CI tests source pins, configuration, fingerprints, recovery, and launch
 
 ## Platform notes
 
-- PostgreSQL listens only on a private Unix socket; HTTP listens only on loopback.
+- PostgreSQL listens only on a private Unix socket; Workhorse listens only on loopback. Optional Caddy LAN access is explicitly enabled.
 - User LaunchAgents require a logged-in GUI session. Upstream systemd/SysV diagnostics are not applicable on macOS.
 - GitLab Shell is built without CGO/GSSAPI; Kerberos authentication is unavailable. System SSH is not configured.
 - PostgreSQL uses `LC_ALL=C` and `max_locks_per_transaction=512` for the large schema import.

@@ -1,0 +1,75 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from lan_proxy import caddyfile, endpoint, read_state, render_gitlab_yaml, url
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LanProxyTests(unittest.TestCase):
+    def test_private_endpoint(self):
+        state = endpoint('192.168.8.100', 8080)
+        self.assertEqual(url(state), 'http://192.168.8.100:8080')
+        for address in ('127.0.0.1', '0.0.0.0', '8.8.8.8', '100.64.0.1', '::1'):
+            with self.assertRaises(ValueError):
+                endpoint(address, 8080)
+        for port in (80, 0, 65536, '8080', True):
+            with self.assertRaises(ValueError):
+                endpoint('10.0.0.1', port)
+
+    def test_config_and_state(self):
+        state = endpoint('172.16.5.10', 8080)
+        text = caddyfile(state)
+        self.assertIn('bind 172.16.5.10', text)
+        self.assertIn('reverse_proxy 127.0.0.1:8929', text)
+        self.assertIn('admin off', text)
+        self.assertIn('auto_https off', text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(read_state(root))
+            (root / 'lan.json').write_text(json.dumps(state))
+            (root / 'Caddyfile').write_text(text)
+            self.assertEqual(read_state(root), state)
+            (root / 'Caddyfile').write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                read_state(root)
+
+    def test_yaml_preserves_other_settings(self):
+        original = b'''production:
+  gitlab:
+    host: 127.0.0.1
+    port: 8929
+    https: false
+    allowed_hosts: [localhost, example.test]
+    action_cable_allowed_origins: [http://example.test]
+  repositories:
+    storages:
+      default:
+        gitaly_address: unix:/private/run/gitaly.sock
+'''
+        instance = Mock()
+        instance.runtime_env.return_value = dict(os.environ)
+        instance.app = str(ROOT)
+        updated = render_gitlab_yaml(instance, ROOT / 'configure_lan.rb', original,
+                                     endpoint('192.168.8.100', 8080))
+        value = json.loads(subprocess.check_output(
+            ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.safe_load(STDIN.read))'],
+            input=updated))['production']
+        self.assertEqual(value['gitlab']['host'], '192.168.8.100')
+        self.assertEqual(value['gitlab']['port'], 8080)
+        self.assertFalse(value['gitlab']['https'])
+        self.assertIn('example.test', value['gitlab']['allowed_hosts'])
+        self.assertIn('127.0.0.1', value['gitlab']['allowed_hosts'])
+        self.assertIn('192.168.8.100', value['gitlab']['allowed_hosts'])
+        self.assertIn('http://192.168.8.100:8080', value['gitlab']['action_cable_allowed_origins'])
+        self.assertEqual(value['repositories']['storages']['default']['gitaly_address'],
+                         'unix:/private/run/gitaly.sock')
+
+
+if __name__ == '__main__':
+    unittest.main()

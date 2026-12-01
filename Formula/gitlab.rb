@@ -8,6 +8,7 @@ class Gitlab < Formula
   depends_on :macos
   depends_on "git"
   depends_on "python@3.13"
+  depends_on "caddy" => :optional
 
   conflicts_with "gitlab-gem", because: "both install a gitlab executable"
 
@@ -31,6 +32,9 @@ class Gitlab < Formula
         gitlab doctor
         gitlab install
       Existing ~/.gitlab-native instances are preserved and detected automatically.
+      Optional LAN access (requires Caddy; trusted networks only):
+        brew install caddy
+        gitlab configure --lan
       Review #{opt_libexec}/README.md. Never use production data.
     EOS
   end
@@ -41,6 +45,7 @@ class Gitlab < Formula
     assert_match "usage: gitlab ", shell_output("#{bin}/gitlab --help")
     assert_match "plan-upgrade", shell_output("#{bin}/gitlab --help")
     assert_match "restart", shell_output("#{bin}/gitlab --help")
+    assert_match "--lan", shell_output("#{bin}/gitlab configure --help")
     assert_equal shell_output("#{bin}/gitlab version"), shell_output("#{bin}/gitlab-native version")
   end
 end

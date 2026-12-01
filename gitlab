@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'macos'))
 from native_source import installer_digest, load_lock
+import lan_proxy
 
 RUNTIME = ROOT / 'macos/gitlab'
 PACKAGE_COMMANDS = {'version', 'doctor', 'plan-upgrade'}
@@ -68,12 +69,42 @@ def main():
     command = args[0] if args else ''
     if command in PACKAGE_COMMANDS or not command or command.startswith('-'):
         execute(RUNTIME, args)
+    if command == 'configure' and args[1:] in (['--help'], ['-h']):
+        execute(RUNTIME, ['configure', '--help'])
     runtime = runpy.run_path(str(RUNTIME))
     root = runtime['safe_root'](options.instance or default_instance(Path.home()))
     instance_args = ['--instance', str(root)]
-    if command in NEW_COMMANDS or command == 'report' or command not in INSTANCE_COMMANDS:
+    if command in NEW_COMMANDS or command == 'report' or command not in INSTANCE_COMMANDS | {'configure'}:
         execute(RUNTIME, instance_args + args)
     saved = retained_runtime(root)
+    def run_saved(path, commands):
+        subprocess.run([sys.executable, '-B', str(path), *instance_args, *commands], check=True)
+
+    if command == 'configure':
+        runtime['platform_check']()
+        lan_proxy.configure(runtime['Instance'](root), saved, args[1:], run_saved)
+        return
+
+    if command in {'start', 'stop', 'restart', 'resume', 'status'} and lan_proxy.read_state(root):
+        if args != [command]:
+            raise ValueError('Unexpected service arguments')
+        instance = runtime['Instance'](root)
+        if command == 'status':
+            run_saved(saved, args)
+            lan_proxy.status_proxy(instance)
+            return
+        if command in {'stop', 'restart'}:
+            with instance.lock():
+                lan_proxy.stop_proxy(instance)
+            run_saved(saved, ['stop'])
+            instance.wait_stopped()
+            if command == 'stop':
+                return
+        run_saved(saved, ['resume' if command == 'resume' else 'start'])
+        with instance.lock():
+            lan_proxy.start_proxy(instance)
+        return
+
     if command == 'restart' and saved.name == 'gitlab-native':
         if args != ['restart']:
             raise ValueError('Usage: gitlab [--instance PATH] restart')
