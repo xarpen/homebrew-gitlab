@@ -67,6 +67,24 @@ The installer checks that both new listeners can be bound before changing the co
 
 Set router TCP forwarding to 80 -> 80 and 443 -> 443 on the server's reserved LAN IPv4 address. Allow TCP 80 and 443 from trusted client networks to the server. In local DNS, resolve both the canonical public hostname and `gitlab.home` to that private address. Keep public DNS pointing to the public IP. Local clients then reach Caddy directly using the existing trusted certificate and canonical hostname, with no NAT reflection required. The alias and plain HTTP IP address are redirect-only; use `http://gitlab.home`, not `https://gitlab.home`. The alias does not receive a certificate and GitLab's canonical URL and internal service endpoints remain unchanged. The recommended standards-based local DNS suffix is `.home.arpa`; `--alias gitlab.home.arpa` is also supported. Leave the old router forwarding and DNS settings in place until the new listener configuration succeeds.
 
+### Optional local HTTPS alias
+
+```sh
+gitlab configure --domain gitlab.example.com --port 8080 --https-port 8443 --alias gitlab.home --alias-tls
+```
+
+The alias now serves GitLab using Caddy's internal CA, independently of the public certificate. HTTP requests for the alias redirect to its own HTTPS URL. The alias HTTPS site accepts private source addresses only; do not rely on this as a replacement for router ACLs (source NAT can change the apparent source). No CA is installed automatically. The public certificate and canonical GitLab URL are unchanged; GitLab may still emit canonical-domain links or redirects. This is experimental dual-host access, not a second canonical GitLab URL.
+
+Use existing destination-IP-restricted local port translation, or a direct connection on the configured HTTPS port for testing. Do not create unrestricted LAN DNAT rules. Local DNS must map the alias to the server LAN IP. No router changes are needed if these settings already work.
+
+Copy only the public root certificate from the server, never its private keys:
+
+```
+~/.gitlab/home/Library/Application Support/Caddy/pki/authorities/local/root.crt
+```
+
+Verify the certificate fingerprint on the server and client with `openssl x509 -in root.crt -noout -fingerprint -sha256` using the actual file path. On a client, Git can trust the certificate specifically for the alias using `git config --global http.https://gitlab.home/.sslCAInfo /absolute/path/to/root.crt` (requires a Git TLS backend supporting CA files). Alternatively import the verified root into the client's trust store. Never disable TLS verification. Trusting a root system-wide allows it to authenticate other names as well; keep the CA private keys protected. Browser trust is separate on some clients.
+
 ## Manage
 
 ```sh

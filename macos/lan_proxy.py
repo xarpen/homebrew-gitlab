@@ -32,7 +32,7 @@ def endpoint(address, port, *, allow_http80=False):
     return {'address': str(ip), 'port': port}
 
 
-def domain_endpoint(address, port, domain, https_port=HTTPS_PORT, alias=None):
+def domain_endpoint(address, port, domain, https_port=HTTPS_PORT, alias=None, alias_tls=False):
     state = endpoint(address, port, allow_http80=True)
     if not isinstance(domain, str):
         raise ValueError('Expected a public DNS hostname')
@@ -65,6 +65,10 @@ def domain_endpoint(address, port, domain, https_port=HTTPS_PORT, alias=None):
                     for label in labels)):
             raise ValueError('Expected a local .home or .home.arpa hostname')
         state['alias'] = alias
+    if type(alias_tls) is not bool or (alias_tls and alias is None):
+        raise ValueError('Local TLS requires a local alias')
+    if alias_tls:
+        state['alias_tls'] = True
     return state
 
 
@@ -101,13 +105,25 @@ def caddyfile(state):
         http_sites = 'http://' + state['domain']
         if 'alias' in state:
             http_sites += ', http://' + state['alias'] + ', http://' + state['address']
+        if state.get('alias_tls'):
+            # Only the local name uses the private CA. Never install trust automatically.
+            http_sites = 'http://' + state['domain'] + ', http://' + state['address']
+            local_site = ('\n' + state['alias'] + ' {\n\ttls internal\n'
+                          '\t@private remote_ip private_ranges\n'
+                          '\thandle @private {\n\t\treverse_proxy 127.0.0.1:8929\n\t}\n'
+                          '\thandle {\n\t\trespond 403\n\t}\n}\n\n'
+                          + 'http://' + state['alias'] + ' {\n\tredir https://'
+                          + state['alias'] + '{uri} permanent\n}\n')
+        else:
+            local_site = ''
         return ('{\n\tadmin off\n\thttp_port ' + str(state['port'])
                 + '\n\thttps_port ' + str(tls_port(state))
+                + ('\n\tskip_install_trust' if state.get('alias_tls') else '')
                 + '\n\tdefault_bind ' + state['address']
                 + '\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n'
                 + state['domain'] + ' {\n\treverse_proxy 127.0.0.1:8929\n}\n\n'
                 + http_sites + ' {\n\tredir '
-                + url(state) + '{uri} permanent\n}\n')
+                + url(state) + '{uri} permanent\n}\n' + local_site)
     return ('{\n\tadmin off\n\tauto_https off\n}\n\n'
             + url(state) + ' {\n\tbind ' + state['address']
             + '\n\treverse_proxy 127.0.0.1:8929\n}\n')
@@ -130,11 +146,12 @@ def read_state(root):
     if set(state) == {'address', 'port'}:
         state = endpoint(state['address'], state['port'])
     elif {'address', 'port', 'domain'} <= set(state) <= {
-            'address', 'port', 'domain', 'https_port', 'alias'}:
+            'address', 'port', 'domain', 'https_port', 'alias', 'alias_tls'}:
         if 'alias' in state and state['alias'] is None:
             raise ValueError('Invalid proxy alias')
         state = domain_endpoint(state['address'], state['port'], state['domain'],
-                                state.get('https_port', HTTPS_PORT), state.get('alias'))
+                                state.get('https_port', HTTPS_PORT), state.get('alias'),
+                                state.get('alias_tls', False))
     else:
         raise ValueError('Invalid proxy configuration')
     if owned_file(root / CONFIG).decode() != caddyfile(state):
@@ -213,7 +230,11 @@ def https_ready(state):
     return result.returncode == 0 and result.stdout == '200'
 
 
-def show_endpoint(state):
+def alias_ca(root):
+    return root / 'home/Library/Application Support/Caddy/pki/authorities/local/root.crt'
+
+
+def show_endpoint(state, root=None):
     if 'domain' in state:
         print('GitLab HTTPS URL: ' + url(state))
         print('Router TCP forwarding: 80 -> {}:{}, 443 -> {}:{}'.format(
@@ -222,6 +243,11 @@ def show_endpoint(state):
             suffix = '' if state['port'] == 80 else ':' + str(state['port'])
             print('HTTP shortcuts (redirect only): http://' + state['alias'] + suffix
                   + ', http://' + state['address'] + suffix)
+        if state.get('alias_tls'):
+            print('Local HTTPS alias: https://' + state['alias'])
+            if root is not None:
+                print('Local CA certificate (public certificate only): ' + str(alias_ca(root)))
+            print('Trust the local CA on each client before using the alias; no trust was installed.')
         print('Local trusted HTTPS probe: ' + ('OK' if https_ready(state) else
               'pending or unverified; check ACME/DNS/forwarding and caddy.stderr.log'))
         print('External reachability is not verified by this local probe.')
@@ -273,7 +299,7 @@ def start_proxy(instance):
     except BaseException:
         stop_proxy(instance)
         raise
-    show_endpoint(state)
+    show_endpoint(state, instance.root)
 
 
 def status_proxy(instance):
@@ -281,7 +307,7 @@ def status_proxy(instance):
     if state:
         print('caddy: ' + instance.job_state('caddy'))
         if instance.job_state('caddy') == 'running':
-            show_endpoint(state)
+            show_endpoint(state, instance.root)
         else:
             print('Configured URL: ' + url(state))
 
@@ -293,6 +319,8 @@ def render_gitlab_yaml(instance, script, original, state):
     args = [ruby, str(script), state['address'], str(state['port'])]
     if 'domain' in state:
         args.append(state['domain'])
+        if state.get('alias_tls'):
+            args.append(state['alias'])
     return subprocess.check_output(args, input=original, env=instance.runtime_env(), cwd=instance.app)
 
 
@@ -318,13 +346,16 @@ def configure(instance, saved, args, run_saved):
     parser.add_argument('--port', type=int, default=8080, help='Local HTTP listener (default 8080)')
     parser.add_argument('--https-port', type=int, help='Local HTTPS listener (default 8443; domain mode)')
     parser.add_argument('--alias', help='HTTP shortcut in .home or .home.arpa (domain mode)')
+    parser.add_argument('--alias-tls', action='store_true', help='Serve the local alias with Caddy internal TLS')
     opts = parser.parse_args(args)
-    if opts.lan and (opts.https_port is not None or opts.alias is not None):
+    if opts.alias_tls and not opts.alias:
+        parser.error('--alias-tls requires --alias')
+    if opts.lan and (opts.https_port is not None or opts.alias is not None or opts.alias_tls):
         parser.error('--https-port and --alias require --domain')
     address = opts.address or lan_address()
     state = (domain_endpoint(address, opts.port, opts.domain,
                              HTTPS_PORT if opts.https_port is None else opts.https_port,
-                             opts.alias) if opts.domain is not None
+                             opts.alias, opts.alias_tls) if opts.domain is not None
              else endpoint(address, opts.port))
     root = instance.root
     with instance.lock():

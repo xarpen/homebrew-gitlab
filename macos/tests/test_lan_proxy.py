@@ -89,6 +89,25 @@ class LanProxyTests(unittest.TestCase):
             self.assertTrue(https_ready(state))
             self.assertIn('example.com:443:192.168.8.100:443', run.call_args.args[0])
 
+    def test_local_tls_alias(self):
+        state = domain_endpoint('192.168.8.100', 8080, 'example.com', 8443,
+                                'gitlab.home', True)
+        text = caddyfile(state)
+        self.assertIn('skip_install_trust', text)
+        self.assertIn('gitlab.home {\n\ttls internal', text)
+        self.assertIn('@private remote_ip private_ranges', text)
+        self.assertIn('respond 403', text)
+        self.assertIn('http://gitlab.home {\n\tredir https://gitlab.home{uri}', text)
+        self.assertIn('example.com {\n\treverse_proxy', text)
+        self.assertEqual(url(state), 'https://example.com')
+        with self.assertRaises(ValueError):
+            domain_endpoint('192.168.8.100', 8080, 'example.com', alias_tls=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'lan.json').write_text(json.dumps(state))
+            (root / 'Caddyfile').write_text(text)
+            self.assertEqual(read_state(root), state)
+
     def test_domain_ready_before_certificate(self):
         state = domain_endpoint('192.168.8.100', 8080, 'example.com')
         with patch('lan_proxy.http.client.HTTPConnection') as connection, \
@@ -169,6 +188,15 @@ class LanProxyTests(unittest.TestCase):
         self.assertIn('example.com', secure['gitlab']['allowed_hosts'])
         self.assertIn('https://example.com', secure['gitlab']['action_cable_allowed_origins'])
         self.assertEqual(secure['repositories'], value['repositories'])
+        local_tls = render_gitlab_yaml(instance, ROOT / 'configure_lan.rb', https,
+                                      domain_endpoint('192.168.8.100', 8080, 'example.com', 8443,
+                                                      'gitlab.home', True))
+        local = json.loads(subprocess.check_output(
+            ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.safe_load(STDIN.read))'],
+            input=local_tls))['production']
+        self.assertEqual(local['gitlab']['host'], 'example.com')
+        self.assertIn('gitlab.home', local['gitlab']['allowed_hosts'])
+        self.assertIn('https://gitlab.home', local['gitlab']['action_cable_allowed_origins'])
 
 
 if __name__ == '__main__':
