@@ -47,6 +47,8 @@ class Gitlab < Formula
     assert_match "restart", shell_output("#{bin}/gitlab --help")
     assert_match "--lan", shell_output("#{bin}/gitlab configure --help")
     assert_match "--domain", shell_output("#{bin}/gitlab configure --help")
+    assert_match "--https-port", shell_output("#{bin}/gitlab configure --help")
+    assert_match "--alias", shell_output("#{bin}/gitlab configure --help")
     assert_equal shell_output("#{bin}/gitlab version"), shell_output("#{bin}/gitlab-native version")
   end
 end

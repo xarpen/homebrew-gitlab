@@ -104,6 +104,8 @@ jobs:
           caddy validate --config /tmp/gitlab-Caddyfile --adapter caddyfile
           PYTHONPATH=macos python3 -c 'from lan_proxy import caddyfile, domain_endpoint; print(caddyfile(domain_endpoint("192.168.8.100", 8080, "example.com")))' > /tmp/gitlab-HTTPS-Caddyfile
           caddy validate --config /tmp/gitlab-HTTPS-Caddyfile --adapter caddyfile
+          PYTHONPATH=macos python3 -c 'from lan_proxy import caddyfile, domain_endpoint; print(caddyfile(domain_endpoint("192.168.8.100", 80, "example.com", 443, "gitlab.home")))' > /tmp/gitlab-alias-Caddyfile
+          caddy validate --config /tmp/gitlab-alias-Caddyfile --adapter caddyfile
           brew test xarpen/gitlab/gitlab
           expected=$(PYTHONPATH=macos python3 -c 'from native_source import installer_digest; print(installer_digest("."))')
           gitlab version

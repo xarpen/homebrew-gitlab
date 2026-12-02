@@ -55,6 +55,18 @@ Use your own public DNS or DDNS hostname. The command sets the canonical URL to 
 
 Startup checks the local HTTP redirect and HTTPS listener without waiting for ACME issuance. `gitlab status` separately attempts a trusted TLS/sign-in check directly against the LAN address, with the public hostname and port preserved. A pending check does not prove external reachability. Inspect `logs/caddy.stderr.log` if certificate issuance fails. Test the canonical HTTPS URL from a separate network, such as a mobile phone with Wi-Fi off. LAN use of the canonical URL requires working NAT loopback or equivalent routing to the translated HTTPS port. No plain HTTP GitLab access is provided in domain mode.
 
+### Direct LAN HTTPS and a short HTTP alias
+
+On macOS systems where binding the standard ports without root is permitted, use:
+
+```sh
+gitlab configure --domain gitlab.example.com --port 80 --https-port 443 --alias gitlab.home
+```
+
+The installer checks that both new listeners can be bound before changing the configuration. If binding fails, retain the previous ports; do not run the installer as root. The default ports remain 8080 and 8443 for backwards compatibility.
+
+Set router TCP forwarding to 80 -> 80 and 443 -> 443 on the server's reserved LAN IPv4 address. Allow TCP 80 and 443 from trusted client networks to the server. In local DNS, resolve both the canonical public hostname and `gitlab.home` to that private address. Keep public DNS pointing to the public IP. Local clients then reach Caddy directly using the existing trusted certificate and canonical hostname, with no NAT reflection required. The alias and plain HTTP IP address are redirect-only; use `http://gitlab.home`, not `https://gitlab.home`. The alias does not receive a certificate and GitLab's canonical URL and internal service endpoints remain unchanged. The recommended standards-based local DNS suffix is `.home.arpa`; `--alias gitlab.home.arpa` is also supported. Leave the old router forwarding and DNS settings in place until the new listener configuration succeeds.
+
 ## Manage
 
 ```sh

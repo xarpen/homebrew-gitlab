@@ -57,6 +57,38 @@ class LanProxyTests(unittest.TestCase):
             (root / 'Caddyfile').write_text(text)
             self.assertEqual(read_state(root), state)
 
+    def test_standard_ports_and_local_alias(self):
+        address = '192.168.8.100'
+        state = domain_endpoint(address, 80, 'example.com', 443, 'GitLab.Home')
+        self.assertEqual(state, {'address': address, 'port': 80, 'domain': 'example.com',
+                                 'https_port': 443, 'alias': 'gitlab.home'})
+        self.assertEqual(url(state), 'https://example.com')
+        self.assertEqual(listeners(state), {(address, 80), (address, 443)})
+        text = caddyfile(state)
+        self.assertIn('http_port 80\n', text)
+        self.assertIn('https_port 443\n', text)
+        self.assertIn('http://example.com, http://gitlab.home, http://192.168.8.100 {', text)
+        self.assertIn('redir https://example.com{uri} permanent', text)
+        for alias in ('https://gitlab.home', '*.home', 'gitlab.home:80', 'gitlab.com',
+                      'gitlab..home', 'gitlab.home\nadmin off'):
+            with self.assertRaises(ValueError):
+                domain_endpoint(address, 80, 'example.com', 443, alias)
+        for port in (0, 80, 65536, True, '443'):
+            with self.assertRaises(ValueError):
+                domain_endpoint(address, 80, 'example.com', port, 'gitlab.home')
+        with self.assertRaises(ValueError):
+            domain_endpoint(address, 8080, 'gitlab.home')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'lan.json').write_text(json.dumps(state))
+            (root / 'Caddyfile').write_text(text)
+            self.assertEqual(read_state(root), state)
+        with patch('lan_proxy.subprocess.run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '200'
+            self.assertTrue(https_ready(state))
+            self.assertIn('example.com:443:192.168.8.100:443', run.call_args.args[0])
+
     def test_domain_ready_before_certificate(self):
         state = domain_endpoint('192.168.8.100', 8080, 'example.com')
         with patch('lan_proxy.http.client.HTTPConnection') as connection, \
@@ -127,7 +159,7 @@ class LanProxyTests(unittest.TestCase):
         self.assertEqual(value['repositories']['storages']['default']['gitaly_address'],
                          'unix:/private/run/gitaly.sock')
         https = render_gitlab_yaml(instance, ROOT / 'configure_lan.rb', updated,
-                                   domain_endpoint('192.168.8.100', 8080, 'example.com'))
+                                   domain_endpoint('192.168.8.100', 80, 'example.com', 443, 'gitlab.home'))
         secure = json.loads(subprocess.check_output(
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.safe_load(STDIN.read))'],
             input=https))['production']

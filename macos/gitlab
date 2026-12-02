@@ -592,6 +592,8 @@ def main():
     mode.add_argument("--domain", help="Public hostname for automatic HTTPS")
     configure.add_argument("--address", help="Private IPv4 address; auto-detect by default")
     configure.add_argument("--port", type=int, default=8080, help="Local HTTP listener")
+    configure.add_argument("--https-port", type=int, help="Local HTTPS listener (domain mode; default 8443)")
+    configure.add_argument("--alias", help="Local .home or .home.arpa HTTP redirect (domain mode)")
     plan = sub.add_parser("plan-upgrade", help="Read-only upgrade path to the packaged version")
     plan.add_argument("installed_version", help="Existing stable GitLab version X.Y.Z")
     build = sub.add_parser("build")

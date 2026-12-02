@@ -23,17 +23,17 @@ CONFIG = 'Caddyfile'
 HTTPS_PORT = 8443
 
 
-def endpoint(address, port):
+def endpoint(address, port, *, allow_http80=False):
     ip = ipaddress.IPv4Address(address)
     if not any(ip in network for network in PRIVATE_LANS):
         raise ValueError('LAN address must be an RFC1918 IPv4 address')
-    if type(port) is not int or not 1024 <= port <= 65535:
-        raise ValueError('Choose an unprivileged TCP port (1024-65535)')
+    if type(port) is not int or not (1024 <= port <= 65535 or (allow_http80 and port == 80)):
+        raise ValueError('Choose a TCP port from 1024-65535 (or 80 for domain HTTP)')
     return {'address': str(ip), 'port': port}
 
 
-def domain_endpoint(address, port, domain):
-    state = endpoint(address, port)
+def domain_endpoint(address, port, domain, https_port=HTTPS_PORT, alias=None):
+    state = endpoint(address, port, allow_http80=True)
     if not isinstance(domain, str):
         raise ValueError('Expected a public DNS hostname')
     domain = domain.lower()
@@ -42,18 +42,40 @@ def domain_endpoint(address, port, domain):
             or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
                    for label in labels)
             or not re.search('[a-z]', labels[-1])
-            or labels[-1] in {'localhost', 'local', 'internal', 'test', 'invalid', 'example', 'onion'}
+            or labels[-1] in {'localhost', 'local', 'home', 'internal', 'test', 'invalid', 'example', 'onion'}
             or domain.endswith('.home.arpa')):
         raise ValueError('Expected a public DNS hostname without scheme, port or wildcard')
-    if port == HTTPS_PORT:
+    if type(https_port) is not int or not (https_port == 443 or 1024 <= https_port <= 65535):
+        raise ValueError('Choose HTTPS port 443 or a TCP port from 1024-65535')
+    if port == https_port:
         raise ValueError('HTTP and HTTPS listeners must use different ports')
-    return dict(state, domain=domain)
+    state['domain'] = domain
+    # Retain the original three-field representation and byte-identical
+    # Caddyfile for instances using the default ports without an alias.
+    if https_port != HTTPS_PORT:
+        state['https_port'] = https_port
+    if alias is not None:
+        if not isinstance(alias, str):
+            raise ValueError('Expected a local .home or .home.arpa hostname')
+        alias = alias.lower()
+        labels = alias.split('.')
+        if (len(alias) > 253 or
+                not (alias.endswith('.home') or alias.endswith('.home.arpa')) or
+                any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                    for label in labels)):
+            raise ValueError('Expected a local .home or .home.arpa hostname')
+        state['alias'] = alias
+    return state
+
+
+def tls_port(state):
+    return state.get('https_port', HTTPS_PORT)
 
 
 def listeners(state):
     result = {(state['address'], state['port'])}
     if 'domain' in state:
-        result.add((state['address'], HTTPS_PORT))
+        result.add((state['address'], tls_port(state)))
     return result
 
 
@@ -76,12 +98,15 @@ def caddyfile(state):
     if 'domain' in state:
         # Explicit HTTP site ensures the redirect listener inherits the LAN bind.
         # The internal ports are NAT targets, not part of the canonical URL.
+        http_sites = 'http://' + state['domain']
+        if 'alias' in state:
+            http_sites += ', http://' + state['alias'] + ', http://' + state['address']
         return ('{\n\tadmin off\n\thttp_port ' + str(state['port'])
-                + '\n\thttps_port ' + str(HTTPS_PORT)
+                + '\n\thttps_port ' + str(tls_port(state))
                 + '\n\tdefault_bind ' + state['address']
                 + '\n\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n\n'
                 + state['domain'] + ' {\n\treverse_proxy 127.0.0.1:8929\n}\n\n'
-                + 'http://' + state['domain'] + ' {\n\tredir '
+                + http_sites + ' {\n\tredir '
                 + url(state) + '{uri} permanent\n}\n')
     return ('{\n\tadmin off\n\tauto_https off\n}\n\n'
             + url(state) + ' {\n\tbind ' + state['address']
@@ -104,8 +129,12 @@ def read_state(root):
         raise ValueError('Invalid proxy configuration')
     if set(state) == {'address', 'port'}:
         state = endpoint(state['address'], state['port'])
-    elif set(state) == {'address', 'port', 'domain'}:
-        state = domain_endpoint(state['address'], state['port'], state['domain'])
+    elif {'address', 'port', 'domain'} <= set(state) <= {
+            'address', 'port', 'domain', 'https_port', 'alias'}:
+        if 'alias' in state and state['alias'] is None:
+            raise ValueError('Invalid proxy alias')
+        state = domain_endpoint(state['address'], state['port'], state['domain'],
+                                state.get('https_port', HTTPS_PORT), state.get('alias'))
     else:
         raise ValueError('Invalid proxy configuration')
     if owned_file(root / CONFIG).decode() != caddyfile(state):
@@ -161,7 +190,7 @@ def proxy_ready(state):
             with conn.getresponse() as response:
                 return (response.status in (301, 308)
                         and response.getheader('Location') == url(state) + '/users/sign_in'
-                        and tcp_open(HTTPS_PORT, state['address']))
+                        and tcp_open(tls_port(state), state['address']))
         finally:
             conn.close()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -177,7 +206,7 @@ def https_ready(state):
     domain = state['domain']
     result = subprocess.run(
         ['/usr/bin/curl', '-q', '--noproxy', '*', '--max-time', '5',
-         '--connect-to', f"{domain}:443:{state['address']}:{HTTPS_PORT}",
+         '--connect-to', f"{domain}:443:{state['address']}:{tls_port(state)}",
          '--silent', '--show-error', '--output', '/dev/null',
          '--write-out', '%{http_code}', url(state) + '/users/sign_in'],
         capture_output=True, text=True)
@@ -188,7 +217,11 @@ def show_endpoint(state):
     if 'domain' in state:
         print('GitLab HTTPS URL: ' + url(state))
         print('Router TCP forwarding: 80 -> {}:{}, 443 -> {}:{}'.format(
-            state['address'], state['port'], state['address'], HTTPS_PORT))
+            state['address'], state['port'], state['address'], tls_port(state)))
+        if 'alias' in state:
+            suffix = '' if state['port'] == 80 else ':' + str(state['port'])
+            print('HTTP shortcuts (redirect only): http://' + state['alias'] + suffix
+                  + ', http://' + state['address'] + suffix)
         print('Local trusted HTTPS probe: ' + ('OK' if https_ready(state) else
               'pending or unverified; check ACME/DNS/forwarding and caddy.stderr.log'))
         print('External reachability is not verified by this local probe.')
@@ -283,9 +316,15 @@ def configure(instance, saved, args, run_saved):
     mode.add_argument('--domain', help='Public DNS hostname for automatic HTTPS')
     parser.add_argument('--address', help='LAN IPv4 address (default: Ethernet/Wi-Fi default route)')
     parser.add_argument('--port', type=int, default=8080, help='Local HTTP listener (default 8080)')
+    parser.add_argument('--https-port', type=int, help='Local HTTPS listener (default 8443; domain mode)')
+    parser.add_argument('--alias', help='HTTP shortcut in .home or .home.arpa (domain mode)')
     opts = parser.parse_args(args)
+    if opts.lan and (opts.https_port is not None or opts.alias is not None):
+        parser.error('--https-port and --alias require --domain')
     address = opts.address or lan_address()
-    state = (domain_endpoint(address, opts.port, opts.domain) if opts.domain
+    state = (domain_endpoint(address, opts.port, opts.domain,
+                             HTTPS_PORT if opts.https_port is None else opts.https_port,
+                             opts.alias) if opts.domain is not None
              else endpoint(address, opts.port))
     root = instance.root
     with instance.lock():
@@ -300,7 +339,10 @@ def configure(instance, saved, args, run_saved):
         occupied = listeners(previous) if previous and instance.loaded('caddy') else set()
         for address, port in sorted(listeners(state) - occupied):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind((address, port))
+                try:
+                    probe.bind((address, port))
+                except OSError as error:
+                    raise RuntimeError(f'Cannot bind {address}:{port}; no configuration changed: {error}') from error
         validate_config(instance, state)
         config = root / 'app/config/gitlab.yml'
         original = owned_file(config)
