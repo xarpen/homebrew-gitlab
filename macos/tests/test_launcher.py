@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,44 @@ class LauncherTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     main()
             execute.assert_called_once_with(saved, ['--instance', str(root), 'check'])
+
+    def test_configure_api_on_existing_instance(self):
+        main = launcher['main']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            saved = root / 'installer/macos/gitlab-native'
+            instance = Mock()
+            instance.lock.return_value = contextlib.nullcontext()
+            fake_runtime = {'safe_root': lambda path: Path(path), 'Instance': Mock(return_value=instance),
+                            'platform_check': Mock()}
+            with patch.dict(main.__globals__, {'retained_runtime': Mock(return_value=saved)}), \
+                    patch('runpy.run_path', return_value=fake_runtime), \
+                    patch.object(main.__globals__['api_limits'], 'set_limit') as limit, \
+                    patch.object(sys, 'argv', ['gitlab', '--instance', str(root), 'configure',
+                                               '--api-max-request-mib', '1024']):
+                main()
+                limit.assert_called_once_with(root, 1024)
+                instance.lock.assert_called_once_with()
+
+    def test_configure_api_rate_profile_on_existing_instance(self):
+        main = launcher['main']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            saved = root / 'installer/macos/gitlab-native'
+            instance = Mock()
+            instance.lock.return_value = contextlib.nullcontext()
+            fake_runtime = {'safe_root': lambda path: Path(path), 'Instance': Mock(return_value=instance),
+                            'platform_check': Mock()}
+            with patch.dict(main.__globals__, {'retained_runtime': Mock(return_value=saved)}), \
+                    patch('runpy.run_path', return_value=fake_runtime), \
+                    patch.object(main.__globals__['api_limits'], 'apply_rate_patch') as apply_patch, \
+                    patch.object(main.__globals__['api_limits'], 'set_rate_profile') as profile, \
+                    patch.object(sys, 'argv', ['gitlab', '--instance', str(root), 'configure',
+                                               '--api-rate-profile', 'ai']):
+                main()
+                instance.ensure_no_jobs.assert_called_once_with()
+                apply_patch.assert_called_once_with(root, ROOT)
+                profile.assert_called_once_with(root, 'ai')
 
     def test_restart_waits_for_legacy_shutdown(self):
         main = launcher['main']

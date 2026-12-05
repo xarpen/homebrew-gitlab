@@ -1,0 +1,53 @@
+diff --git a/lib/api/helpers/blob_helpers.rb b/lib/api/helpers/blob_helpers.rb
+--- a/lib/api/helpers/blob_helpers.rb
++++ b/lib/api/helpers/blob_helpers.rb
+@@ -5,7 +5,7 @@
+     module BlobHelpers
+       extend Grape::API::Helpers
+ 
+-      MAX_BLOB_SIZE = 10.megabytes
++      MAX_BLOB_SIZE = Integer(ENV.fetch('GITLAB_LARGE_BLOB_THRESHOLD_BYTES', 10.megabytes))
+       LARGE_BLOB_THROTTLED_ERROR = <<~ERROR.freeze
+         The requested blob is over the threshold size of #{MAX_BLOB_SIZE}.
+         Access this blob using '/projects/:id/repository/blobs/:sha/raw' to avoid this error.
+diff --git a/app/uploaders/repositories/commits_uploader.rb b/app/uploaders/repositories/commits_uploader.rb
+--- a/app/uploaders/repositories/commits_uploader.rb
++++ b/app/uploaders/repositories/commits_uploader.rb
+@@ -5,7 +5,7 @@
+     include ObjectStorage::Concern
+ 
+     DEFAULT_MAX_REQUEST_SIZE = 300.megabytes
+-    MAX_RATE_LIMITED_REQUEST_SIZE = 20.megabytes
++    MAX_RATE_LIMITED_REQUEST_SIZE = Integer(ENV.fetch('GITLAB_LARGE_COMMIT_THRESHOLD_BYTES', 20.megabytes))
+ 
+     # On Cloud Native GitLab, /srv/gitlab/public/uploads/tmp is a shared mount.
+     # Use a subpath from that directory to ensure the gitlab-workhorse and webservice
+diff --git a/lib/gitlab/application_rate_limiter/labkit_adapter/supported_rate_limits.rb b/lib/gitlab/application_rate_limiter/labkit_adapter/supported_rate_limits.rb
+--- a/lib/gitlab/application_rate_limiter/labkit_adapter/supported_rate_limits.rb
++++ b/lib/gitlab/application_rate_limiter/labkit_adapter/supported_rate_limits.rb
+@@ -633,9 +633,9 @@
+               period: 1.minute
+             ),
+             large_blob_download: ::Labkit::RateLimit::Rule.new(
+-              name: 'limit_large_blob_downloads_by_project',
+-              characteristics: %i[project],
+-              limit: 5,
++              name: 'limit_large_blob_downloads_by_project',
++              characteristics: %i[project],
++              limit: Integer(ENV.fetch('GITLAB_LARGE_BLOB_REQUESTS_PER_MINUTE', 5)),
+               period: 1.minute,
+               action: :limit
+             ),
+@@ -1635,9 +1635,9 @@
+               action: :limit
+             ),
+             user_large_commit_request: ::Labkit::RateLimit::Rule.new(
+-              name: 'limit_large_commit_requests_by_user',
+-              characteristics: %i[user],
+-              limit: 3,
++              name: 'limit_large_commit_requests_by_user',
++              characteristics: %i[user],
++              limit: Integer(ENV.fetch('GITLAB_LARGE_COMMIT_REQUESTS_PER_30_SECONDS', 3)),
+               period: 30.seconds,
+               action: :limit
+             ),
