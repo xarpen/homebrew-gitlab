@@ -111,7 +111,7 @@ gitlab configure --api-max-request-mib 1024
 gitlab restart
 ```
 
-This sets GitLab's `GITLAB_COMMITS_MAX_REQUEST_SIZE_BYTES` in the instance-local Puma configuration, without changing the retained installer fingerprint, rebuilding GitLab, or modifying repository data. It works with existing instances after updating the Homebrew launcher. The setting persists across service restarts; the command is idempotent. Use the same command with `300` to return to the upstream default size and restart again. The supported range is 1–1536 MiB.
+This sets GitLab's `GITLAB_COMMITS_MAX_REQUEST_SIZE_BYTES` in the instance-local Puma configuration, without changing the retained installer fingerprint, rebuilding GitLab, or modifying repository data. It works with existing instances after updating the Homebrew launcher. The setting persists across service restarts; the command is idempotent. Use the same command with `300` to return to the upstream default size and restart again. The supported range is 1–1024 MiB.
 
 This is a request size, not a raw file size: JSON or Base64 encoding adds overhead. The separate large-request rate limits and external connector limits are unchanged. Large concurrent uploads can exhaust RAM or temporary storage; prefer Git pushes for very large files. See [GitLab's commits and files API limits](https://docs.gitlab.com/administration/instance_limits/#commits-and-files-api-limits).
 
@@ -122,18 +122,18 @@ GitLab separately throttles large blob/file reads and large commit/file writes. 
 ```sh
 gitlab stop
 gitlab configure --api-rate-profile ai
-gitlab configure --api-max-request-mib 1536
+gitlab configure --api-max-request-mib 1024
 gitlab start
 ```
 
 | Limit | Default | AI |
 | --- | --- | --- |
-| Large blob threshold | 10 MiB | 1000 MiB |
+| Large blob threshold | 10 MiB | 1024 MiB |
 | Large blob requests per minute (per project) | 5 | 300 |
-| Large commit request threshold | 20 MiB | 1000 MiB |
+| Large commit request threshold | 20 MiB | 1024 MiB |
 | Large commit requests per 30 seconds (per user) | 3 | 60 |
 
-The example opts in to a separate 1536 MiB request body cap (1.5 GiB), leaving room for Base64 expansion of a 1000 MiB asset. This does not guarantee successful transfers of that size: concurrent requests and JSON parsing can consume several times the file size in memory. Keep general API rate limits enabled for untrusted clients; requests below the large-file thresholds are not subject to these special throttles. Prefer Git LFS and ordinary Git pushes for large binary assets, such as Unity HDRP textures.
+The example sets a separate 1024 MiB (1 GiB) request body cap. Base64 and JSON overhead mean that a full 1 GiB binary asset cannot be written in a single Base64-encoded API request under this cap. Concurrent requests and JSON parsing can consume several times the file size in memory. Keep general API rate limits enabled for untrusted clients; requests below the large-file thresholds are not subject to these special throttles. Prefer Git LFS and ordinary Git pushes for large binary assets, such as Unity HDRP textures.
 
 New installations stage the patch automatically; existing installations need the updated Homebrew launcher and must be stopped. The launcher checks that the retained source pin and installed VERSION/REVISION match the package, then checks that the patch applies cleanly (or is already applied) before changing source files. It does not change the retained installer or repository data. A mismatch is an error, not an invitation to force-apply the patch.
 

@@ -18,10 +18,10 @@ RATE_KEYS = (
     b'GITLAB_LARGE_COMMIT_REQUESTS_PER_30_SECONDS',
 )
 MIB = 1024 * 1024
-MAX_REQUEST_MIB = 1536
+MAX_REQUEST_MIB = 1024
 PROFILES = {
     'default': (10 * MIB, 5, 20 * MIB, 3),
-    'ai': (1000 * MIB, 300, 1000 * MIB, 60),
+    'ai': (1024 * MIB, 300, 1024 * MIB, 60),
 }
 PATCH_NAME = '001-configurable-large-file-api-rates.patch'
 PATCH_TARGETS = (
