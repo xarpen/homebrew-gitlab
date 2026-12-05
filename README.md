@@ -102,6 +102,19 @@ New instances use `~/.gitlab`. Existing `~/.gitlab-native` installations are det
 
 Logs are in the instance's `logs/` directory. Use `gitlab report` for a metadata-only support report. Redact logs before sharing and never share passwords, configuration secrets, or private data.
 
+### Configure the commits and repository files API request size
+
+For a private instance used with large repositories or AI tools, opt in to a larger request body limit:
+
+```sh
+gitlab configure --api-max-request-mib 1024
+gitlab restart
+```
+
+This sets GitLab's `GITLAB_COMMITS_MAX_REQUEST_SIZE_BYTES` in the instance-local Puma configuration, without changing the retained installer fingerprint, rebuilding GitLab, or modifying repository data. It works with existing instances after updating the Homebrew launcher. The setting persists across service restarts; the command is idempotent. Use the same command with `300` to return to the upstream default size and restart again. The supported range is 1–1024 MiB.
+
+This is a request size, not a raw file size: JSON or Base64 encoding adds overhead. The separate large-request rate limits and external connector limits are unchanged. Large concurrent uploads can exhaust RAM or temporary storage; prefer Git pushes for very large files. See [GitLab's commits and files API limits](https://docs.gitlab.com/administration/instance_limits/#commits-and-files-api-limits).
+
 ## Update the installer
 
 ```sh

@@ -590,6 +590,8 @@ def main():
     mode = configure.add_mutually_exclusive_group(required=True)
     mode.add_argument("--lan", action="store_true", help="Private LAN HTTP")
     mode.add_argument("--domain", help="Public hostname for automatic HTTPS")
+    mode.add_argument("--api-max-request-mib", type=int,
+                      help="Set commits/files API request size (1-1024 MiB); restart to apply")
     configure.add_argument("--address", help="Private IPv4 address; auto-detect by default")
     configure.add_argument("--port", type=int, default=8080, help="Local HTTP listener")
     configure.add_argument("--https-port", type=int, help="Local HTTPS listener (domain mode; default 8443)")
@@ -635,7 +637,7 @@ def main():
         doctor()
         return
     if args.command == "configure":
-        raise RuntimeError("Use the installed gitlab launcher for LAN configuration.")
+        raise RuntimeError("Use the installed gitlab launcher for configuration.")
     platform_check()
     instance = Instance(safe_root(args.instance))
     if args.command in ("prepare", "install"):
