@@ -18,9 +18,10 @@ RATE_KEYS = (
     b'GITLAB_LARGE_COMMIT_REQUESTS_PER_30_SECONDS',
 )
 MIB = 1024 * 1024
+MAX_REQUEST_MIB = 1536
 PROFILES = {
     'default': (10 * MIB, 5, 20 * MIB, 3),
-    'ai': (100 * MIB, 300, 100 * MIB, 60),
+    'ai': (1000 * MIB, 300, 1000 * MIB, 60),
 }
 PATCH_NAME = '001-configurable-large-file-api-rates.patch'
 PATCH_TARGETS = (
@@ -31,8 +32,8 @@ PATCH_TARGETS = (
 
 
 def set_limit(root, mib):
-    if not isinstance(mib, int) or not 1 <= mib <= 1024:
-        raise ValueError('API request limit must be between 1 and 1024 MiB')
+    if not isinstance(mib, int) or not 1 <= mib <= MAX_REQUEST_MIB:
+        raise ValueError(f'API request limit must be between 1 and {MAX_REQUEST_MIB} MiB')
     return _set_values(root, MARKER, {KEY: mib * MIB})
 
 

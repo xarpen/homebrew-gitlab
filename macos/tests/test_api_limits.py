@@ -33,7 +33,7 @@ class ApiLimitsTests(unittest.TestCase):
         set_limit(self.root, 1024)
         self.assertTrue(set_rate_profile(self.root, 'ai'))
         content = self.config.read_bytes()
-        for key, value in zip(RATE_KEYS, (104857600, 300, 104857600, 60)):
+        for key, value in zip(RATE_KEYS, (1048576000, 300, 1048576000, 60)):
             self.assertIn(key + b'" = "' + str(value).encode() + b'"', content)
         self.assertIn(b'1073741824', content)
         self.assertFalse(set_rate_profile(self.root, 'ai'))
@@ -58,8 +58,16 @@ class ApiLimitsTests(unittest.TestCase):
             set_limit(self.root, 1024)
         self.assertEqual(self.config.read_bytes(), content)
 
+    def test_max_request_size_for_large_base64_assets(self):
+        self.assertTrue(set_limit(self.root, 1536))
+        self.assertIn(b'1610612736', self.config.read_bytes())
+        self.assertFalse(set_limit(self.root, 1536))
+        # The 1000 MiB rate threshold is separate from the request size cap.
+        self.assertTrue(set_rate_profile(self.root, 'ai'))
+        self.assertIn(b'1610612736', self.config.read_bytes())
+
     def test_reject_invalid_size(self):
-        for size in (0, -1, 1025):
+        for size in (0, -1, 1537):
             with self.assertRaises(ValueError):
                 set_limit(self.root, size)
         self.assertEqual(self.config.read_bytes(), self.original)
