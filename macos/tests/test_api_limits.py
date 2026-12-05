@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from api_limits import KEY, MARKER, set_limit
+from api_limits import KEY, MARKER, RATE_KEYS, RATE_MARKER, set_limit, set_rate_profile
 
 
 class ApiLimitsTests(unittest.TestCase):
@@ -28,6 +28,28 @@ class ApiLimitsTests(unittest.TestCase):
         result = self.config.read_bytes()
         self.assertEqual(result.count(MARKER), 1)
         self.assertIn(b'314572800', result)
+
+    def test_profiles_preserve_request_limit(self):
+        set_limit(self.root, 1024)
+        self.assertTrue(set_rate_profile(self.root, 'ai'))
+        content = self.config.read_bytes()
+        for key, value in zip(RATE_KEYS, (104857600, 300, 104857600, 60)):
+            self.assertIn(key + b'" = "' + str(value).encode() + b'"', content)
+        self.assertIn(b'1073741824', content)
+        self.assertFalse(set_rate_profile(self.root, 'ai'))
+        self.assertTrue(set_limit(self.root, 300))
+        self.assertTrue(set_rate_profile(self.root, 'default'))
+        self.assertEqual(self.config.read_bytes().count(RATE_MARKER), 1)
+        self.assertEqual(self.config.read_bytes().count(MARKER), 1)
+        self.assertIn(b'314572800', self.config.read_bytes())
+        self.assertIn(b'10485760', self.config.read_bytes())
+        self.assertIn(b'20971520', self.config.read_bytes())
+
+    def test_request_limit_after_profile(self):
+        set_rate_profile(self.root, 'ai')
+        set_limit(self.root, 1024)
+        self.assertFalse(set_rate_profile(self.root, 'ai'))
+        self.assertFalse(set_limit(self.root, 1024))
 
     def test_reject_unmanaged_override(self):
         content = self.original + b'ENV["' + KEY + b'"] = "100"\n'

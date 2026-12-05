@@ -83,14 +83,23 @@ def main():
 
     if command == 'configure':
         runtime['platform_check']()
-        if any(arg == '--api-max-request-mib' or arg.startswith('--api-max-request-mib=')
+        if any(arg.split('=', 1)[0] in ('--api-max-request-mib', '--api-rate-profile')
                for arg in args[1:]):
             config = argparse.ArgumentParser(prog='gitlab configure', allow_abbrev=False)
-            config.add_argument('--api-max-request-mib', type=int, required=True)
-            mib = config.parse_args(args[1:]).api_max_request_mib
-            with runtime['Instance'](root).lock():
-                api_limits.set_limit(root, mib)
-            print(f'Commits/Files API request limit configured: {mib} MiB. Run gitlab restart to apply.')
+            mode = config.add_mutually_exclusive_group(required=True)
+            mode.add_argument('--api-max-request-mib', type=int)
+            mode.add_argument('--api-rate-profile', choices=('default', 'ai'))
+            settings = config.parse_args(args[1:])
+            instance = runtime['Instance'](root)
+            with instance.lock():
+                if settings.api_rate_profile is not None:
+                    instance.ensure_no_jobs()
+                    api_limits.apply_rate_patch(root, ROOT)
+                    api_limits.set_rate_profile(root, settings.api_rate_profile)
+                    print(f'API rate profile configured: {settings.api_rate_profile}. Run gitlab start to apply.')
+                else:
+                    api_limits.set_limit(root, settings.api_max_request_mib)
+                    print(f'Commits/Files API request limit configured: {settings.api_max_request_mib} MiB. Run gitlab restart to apply.')
             return
         lan_proxy.configure(runtime['Instance'](root), saved, args[1:], run_saved)
         return

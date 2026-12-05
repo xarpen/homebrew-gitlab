@@ -592,6 +592,8 @@ def main():
     mode.add_argument("--domain", help="Public hostname for automatic HTTPS")
     mode.add_argument("--api-max-request-mib", type=int,
                       help="Set commits/files API request size (1-1024 MiB); restart to apply")
+    mode.add_argument("--api-rate-profile", choices=("default", "ai"),
+                      help="Configure large-file API rates (stop the instance first)")
     configure.add_argument("--address", help="Private IPv4 address; auto-detect by default")
     configure.add_argument("--port", type=int, default=8080, help="Local HTTP listener")
     configure.add_argument("--https-port", type=int, help="Local HTTPS listener (domain mode; default 8443)")

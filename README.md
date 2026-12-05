@@ -115,6 +115,28 @@ This sets GitLab's `GITLAB_COMMITS_MAX_REQUEST_SIZE_BYTES` in the instance-local
 
 This is a request size, not a raw file size: JSON or Base64 encoding adds overhead. The separate large-request rate limits and external connector limits are unchanged. Large concurrent uploads can exhaust RAM or temporary storage; prefer Git pushes for very large files. See [GitLab's commits and files API limits](https://docs.gitlab.com/administration/instance_limits/#commits-and-files-api-limits).
 
+### Configure large-file API rate limits
+
+GitLab separately throttles large blob/file reads and large commit/file writes. The included source patch preserves upstream defaults unless the optional AI profile is configured.
+
+```sh
+gitlab stop
+gitlab configure --api-rate-profile ai
+gitlab configure --api-max-request-mib 1024
+gitlab start
+```
+
+| Limit | Default | AI |
+| --- | --- | --- |
+| Large blob threshold | 10 MiB | 100 MiB |
+| Large blob requests per minute (per project) | 5 | 300 |
+| Large commit request threshold | 20 MiB | 100 MiB |
+| Large commit requests per 30 seconds (per user) | 3 | 60 |
+
+New installations stage the patch automatically; existing installations need the updated Homebrew launcher and must be stopped. The launcher checks that the retained source pin and installed VERSION/REVISION match the package, then checks that the patch applies cleanly (or is already applied) before changing source files. It does not change the retained installer or repository data. A mismatch is an error, not an invitation to force-apply the patch.
+
+To restore upstream rate values, stop GitLab, run `gitlab configure --api-rate-profile default`, and start it again. The maximum request size is configured separately. The AI profile increases the project-wide large-blob quota, including requests from unauthenticated clients where public repositories permit access. Retain general rate limits for untrusted traffic and monitor memory and storage; this profile is intended for trusted private servers. External connector limits are unaffected.
+
 ## Update the installer
 
 ```sh
